@@ -7,9 +7,18 @@ Only the visible logo is removed. The invisible SynthID watermark is out of scop
 ## Status
 
 - M0 (watermark analysis): done, see [docs/m0-watermark-analysis.md](docs/m0-watermark-analysis.md)
-- M1 (processing engine): Python prototype in `prototype/`, Rust engine next
+- M1 (processing engine): Rust engine and `gwr` CLI in `engine/`
 
-## Try the prototype
+## Try the engine (CLI)
+
+```sh
+cd engine
+cargo run --release -- -o out/ image1.png image2.jpg
+```
+
+It detects the logo (original download: 96 px, 64 px margin; preview copy: 48 px, 96 px margin), removes it by reverse alpha blending, and writes `<name>_clean.<ext>`. Images without the logo are skipped.
+
+## Python prototype
 
 ```sh
 pip install pillow numpy
