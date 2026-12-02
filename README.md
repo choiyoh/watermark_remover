@@ -21,7 +21,7 @@ npx tauri dev      # run in development
 npx tauri build    # build an installer for this OS
 ```
 
-Linux needs `libwebkit2gtk-4.1-dev libsoup-3.0-dev librsvg2-dev`. Installers for Windows (.msi, .exe) and macOS (.dmg) are built by the `app` GitHub Actions workflow and attached to each run as artifacts. They are unsigned, so Windows SmartScreen and macOS Gatekeeper will warn on first launch.
+Linux needs `libwebkit2gtk-4.1-dev libsoup-3.0-dev librsvg2-dev`. Installers for Windows (.msi, .exe) and macOS (.dmg) are built by the `app` GitHub Actions workflow and attached to each run as artifacts. They are not signed with a paid certificate, so Windows SmartScreen and macOS Gatekeeper will warn on first launch. The macOS app is ad-hoc signed and universal (Apple Silicon and Intel). On first launch macOS says it cannot verify the developer: open System Settings > Privacy & Security and click Open Anyway. If an older build says the app is damaged, run `xattr -cr "/Applications/Gemini Watermark Cleaner.app"`.
 
 ## Try the engine (CLI)
 
