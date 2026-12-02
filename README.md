@@ -8,6 +8,20 @@ Only the visible logo is removed. The invisible SynthID watermark is out of scop
 
 - M0 (watermark analysis): done, see [docs/m0-watermark-analysis.md](docs/m0-watermark-analysis.md)
 - M1 (processing engine): Rust engine and `gwr` CLI in `engine/`
+- M2 (desktop app): Tauri 2 + React app in `app/`
+
+## Desktop app
+
+Drag images or folders onto the window (or use 파일 추가). Each image is checked in the background; the list shows 제거됨 / 워터마크 없음 / 실패. Select one to compare before and after with a slider, or zoom into the logo area. 저장 writes `<name>_clean.<ext>` next to the original (or into a chosen folder) and never overwrites anything.
+
+```sh
+cd app
+npm install
+npx tauri dev      # run in development
+npx tauri build    # build an installer for this OS
+```
+
+Linux needs `libwebkit2gtk-4.1-dev libsoup-3.0-dev librsvg2-dev`. Installers for Windows (.msi, .exe) and macOS (.dmg) are built by the `app` GitHub Actions workflow and attached to each run as artifacts. They are unsigned, so Windows SmartScreen and macOS Gatekeeper will warn on first launch.
 
 ## Try the engine (CLI)
 

@@ -1,0 +1,314 @@
+//! Tauri backend: batch detection/removal, previews and saving.
+//!
+//! Images are not kept in memory between calls. Each command re-reads the file
+//! and re-runs the engine (a few tens of ms per image), so a batch of hundreds
+//! of large images stays light.
+
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use gwr_engine::{DEFAULT_THRESHOLD, Detection, process};
+use image::{DynamicImage, ImageFormat, imageops::FilterType};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use tauri::{AppHandle, Emitter};
+
+const IMAGE_EXTS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
+const THUMB_SIZE: u32 = 160;
+const PREVIEW_SIZE: u32 = 1600;
+/// Extra pixels shown around the logo in the zoomed view.
+const ZOOM_PAD: u32 = 40;
+
+fn is_image(p: &Path) -> bool {
+    p.extension()
+        .map(|e| IMAGE_EXTS.contains(&e.to_string_lossy().to_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+fn is_our_output(p: &Path) -> bool {
+    p.file_stem()
+        .map(|s| s.to_string_lossy().ends_with("_clean"))
+        .unwrap_or(false)
+}
+
+fn collect(p: &Path, out: &mut Vec<String>) {
+    if p.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(p) {
+            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for e in entries {
+                collect(&e, out);
+            }
+        }
+    } else if is_image(p) && !is_our_output(p) {
+        out.push(p.to_string_lossy().into_owned());
+    }
+}
+
+/// Expand dropped files and folders into a flat, sorted list of image files.
+#[tauri::command]
+fn expand_paths(paths: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in paths {
+        collect(Path::new(&p), &mut out);
+    }
+    out
+}
+
+/// Files passed on the command line (e.g. "Open with" on Windows).
+#[tauri::command]
+fn initial_paths() -> Vec<String> {
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| Path::new(a).exists())
+        .collect();
+    expand_paths(args)
+}
+
+#[derive(Deserialize)]
+struct Job {
+    id: u64,
+    path: String,
+}
+
+#[derive(Serialize, Clone, Default)]
+struct ItemUpdate {
+    id: u64,
+    /// "done" (logo removed), "clean" (no logo found) or "error".
+    status: &'static str,
+    variant: Option<&'static str>,
+    score: Option<f32>,
+    width: u32,
+    height: u32,
+    thumb: Option<String>,
+    error: Option<String>,
+}
+
+fn encode(img: &DynamicImage, fmt: ImageFormat) -> Result<String, String> {
+    let mut buf = Cursor::new(Vec::new());
+    let img = if fmt == ImageFormat::Jpeg {
+        DynamicImage::ImageRgb8(img.to_rgb8())
+    } else {
+        img.clone()
+    };
+    img.write_to(&mut buf, fmt).map_err(|e| e.to_string())?;
+    let mime = if fmt == ImageFormat::Jpeg {
+        "jpeg"
+    } else {
+        "png"
+    };
+    Ok(format!(
+        "data:image/{mime};base64,{}",
+        B64.encode(buf.into_inner())
+    ))
+}
+
+fn load_and_process(path: &str) -> Result<(DynamicImage, gwr_engine::Outcome), String> {
+    let img = image::open(path).map_err(|e| format!("이미지를 열 수 없어요: {e}"))?;
+    let out = process(&img, DEFAULT_THRESHOLD);
+    Ok((img, out))
+}
+
+fn analyze(job: &Job) -> ItemUpdate {
+    match load_and_process(&job.path) {
+        Err(e) => ItemUpdate {
+            id: job.id,
+            status: "error",
+            error: Some(e),
+            ..Default::default()
+        },
+        Ok((img, out)) => {
+            let thumb = out.image.thumbnail(THUMB_SIZE, THUMB_SIZE);
+            ItemUpdate {
+                id: job.id,
+                status: if out.detection.is_some() {
+                    "done"
+                } else {
+                    "clean"
+                },
+                variant: out.detection.map(|d| d.variant.name()),
+                score: out.detection.or(out.best).map(|d| d.score),
+                width: img.width(),
+                height: img.height(),
+                thumb: encode(&thumb, ImageFormat::Jpeg).ok(),
+                error: None,
+            }
+        }
+    }
+}
+
+/// Analyze and clean a batch in the background. Emits `item-update` per image
+/// as soon as it is ready, then `batch-done`.
+#[tauri::command]
+async fn process_batch(app: AppHandle, jobs: Vec<Job>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        jobs.par_iter().for_each(|job| {
+            let _ = app.emit("item-update", analyze(job));
+        });
+        let _ = app.emit("batch-done", ());
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+struct Preview {
+    before: String,
+    after: String,
+    /// Close-up of the logo area, before and after (PNG, full resolution).
+    zoom_before: Option<String>,
+    zoom_after: Option<String>,
+}
+
+fn zoom_crop(img: &DynamicImage, d: &Detection) -> DynamicImage {
+    let x = d.x.saturating_sub(ZOOM_PAD);
+    let y = d.y.saturating_sub(ZOOM_PAD);
+    let w = (d.size + 2 * ZOOM_PAD).min(img.width() - x);
+    let h = (d.size + 2 * ZOOM_PAD).min(img.height() - y);
+    img.crop_imm(x, y, w, h)
+}
+
+#[tauri::command]
+async fn get_preview(path: String) -> Result<Preview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (img, out) = load_and_process(&path)?;
+        let small = |i: &DynamicImage| i.resize(PREVIEW_SIZE, PREVIEW_SIZE, FilterType::Triangle);
+        let (zb, za) = match &out.detection {
+            Some(d) => (
+                Some(encode(&zoom_crop(&img, d), ImageFormat::Png)?),
+                Some(encode(&zoom_crop(&out.image, d), ImageFormat::Png)?),
+            ),
+            None => (None, None),
+        };
+        Ok(Preview {
+            before: encode(&small(&img), ImageFormat::Jpeg)?,
+            after: encode(&small(&out.image), ImageFormat::Jpeg)?,
+            zoom_before: zb,
+            zoom_after: za,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// `<stem>_clean.<ext>` in `dir`, adding ` (2)`, ` (3)`… instead of overwriting.
+fn output_path(src: &Path, dir: &Path) -> PathBuf {
+    let stem = src.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = src
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_else(|| "png".into());
+    let mut p = dir.join(format!("{stem}_clean.{ext}"));
+    let mut n = 2;
+    while p.exists() {
+        p = dir.join(format!("{stem}_clean ({n}).{ext}"));
+        n += 1;
+    }
+    p
+}
+
+fn save_one(path: &str, out_dir: Option<&str>) -> Result<String, String> {
+    let src = Path::new(path);
+    let (_, out) = load_and_process(path)?;
+    if out.detection.is_none() {
+        return Err("워터마크가 없어서 저장하지 않았어요".into());
+    }
+    let dir = match out_dir {
+        Some(d) => PathBuf::from(d),
+        None => src.parent().map(Path::to_path_buf).unwrap_or_default(),
+    };
+    let dst = output_path(src, &dir);
+    match ImageFormat::from_path(&dst) {
+        Ok(ImageFormat::Jpeg) => {
+            let f = std::fs::File::create(&dst).map_err(|e| e.to_string())?;
+            let mut w = std::io::BufWriter::new(f);
+            let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, 95);
+            out.image
+                .to_rgb8()
+                .write_with_encoder(enc)
+                .map_err(|e| e.to_string())?;
+        }
+        _ => out.image.save(&dst).map_err(|e| e.to_string())?,
+    }
+    Ok(dst.to_string_lossy().into_owned())
+}
+
+#[derive(Serialize, Clone)]
+struct SaveResult {
+    id: u64,
+    saved: Option<String>,
+    error: Option<String>,
+}
+
+/// Save cleaned copies. `out_dir = None` saves next to each original.
+/// Originals are never overwritten. Emits `save-update` per file.
+#[tauri::command]
+async fn save_batch(app: AppHandle, jobs: Vec<Job>, out_dir: Option<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        jobs.par_iter().for_each(|job| {
+            let r = save_one(&job.path, out_dir.as_deref());
+            let _ = app.emit(
+                "save-update",
+                SaveResult {
+                    id: job.id,
+                    saved: r.as_ref().ok().cloned(),
+                    error: r.err(),
+                },
+            );
+        });
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![
+            expand_paths,
+            initial_paths,
+            process_batch,
+            get_preview,
+            save_batch
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_path_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("gwr-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("a.png");
+        assert_eq!(output_path(&src, &dir), dir.join("a_clean.png"));
+        std::fs::write(dir.join("a_clean.png"), b"x").unwrap();
+        assert_eq!(output_path(&src, &dir), dir.join("a_clean (2).png"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn expand_skips_outputs_and_non_images() {
+        let dir = std::env::temp_dir().join(format!("gwr-exp-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for f in ["b.png", "a.JPG", "a_clean.png", "notes.txt", "sub/c.webp"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let got = expand_paths(vec![dir.to_string_lossy().into_owned()]);
+        let names: Vec<_> = got
+            .iter()
+            .map(|p| {
+                Path::new(p)
+                    .strip_prefix(&dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(names, ["a.JPG", "b.png", "sub/c.webp"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

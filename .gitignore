@@ -1,3 +1,6 @@
 __pycache__/
 *_clean.*
 target/
+node_modules/
+app/dist/
+app/src-tauri/gen/
