@@ -33,3 +33,12 @@ Reverse blending removes the logo cleanly on all 7 samples (see `docs/m0_before_
 - No sample smaller than 1024 px yet, so the small-logo variant (expected 48 x 48 px, 32 px margin) is unverified.
 - A cleaner map needs 2 to 3 images with a pure black background (prompt Gemini for "solid black image").
 - Detection (does the image actually have the logo, and where) is not implemented yet; the prototype assumes the fixed position.
+
+## Update: pure black sample (1200 x 896, RGB PNG)
+
+- Logo is **48 x 48 px**, but **96 px** from the right and bottom edges (not the 32 px guessed in the plan).
+- Inside the shape the alpha is a flat **0.30**, not 0.50 as in the large samples.
+- The shape matches the 96 px logo scaled down (correlation 0.998).
+- Its own alpha map (`assets/gemini_alpha_48_black.png`) removes the logo exactly on this image (residual at most 3 of 255).
+
+Conclusion: logo size, margin and strength are not fixed. The engine must find the position by template matching and fit the strength per image, instead of hard-coding 96 px / 64 px / 0.50. Whether this sample was downloaded directly from Gemini or re-saved is still to confirm.
