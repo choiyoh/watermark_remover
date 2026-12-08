@@ -20,12 +20,14 @@ Gemini アプリで作成した画像に入る、きらめき（スパークル�
 
 ## ダウンロード
 
-インストーラーは GitHub Actions で作成されます。
+**[リリースページ](https://github.com/choiyoh/watermark_remover/releases/latest)** から最新のインストーラーをダウンロードしてください。
 
-1. リポジトリの **Actions** タブで **app** ワークフローを選びます。
-2. 最新の成功した実行を開き、ページ下部の **Artifacts** からダウンロードします。
-   - Windows：`installer-Windows`（zip 内に `.msi` または `-setup.exe`）
-   - macOS：`installer-macOS`（zip 内に `.dmg`、Apple Silicon と Intel の両方に対応）
+| OS | ファイル |
+| --- | --- |
+| Windows（64 ビット） | `GeminiWatermarkCleaner_<バージョン>_windows_x64_setup.exe`（または `.msi`） |
+| macOS（Apple Silicon と Intel） | `GeminiWatermarkCleaner_<バージョン>_macos_universal.dmg` |
+
+変更ごとのビルドは **Actions → app → Artifacts** からも入手できます。
 
 ## 初回起動
 

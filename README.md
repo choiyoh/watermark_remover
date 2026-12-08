@@ -20,12 +20,14 @@ Only the visible logo is removed. Google's invisible SynthID watermark is out of
 
 ## Download
 
-Installers are built by GitHub Actions.
+Get the latest installer from the **[Releases page](https://github.com/choiyoh/watermark_remover/releases/latest)**.
 
-1. Open the repository's **Actions** tab and choose the **app** workflow.
-2. Open the latest successful run and download from **Artifacts** at the bottom of the page.
-   - Windows: `installer-Windows` (`.msi` or `-setup.exe` inside the zip)
-   - macOS: `installer-macOS` (`.dmg` inside the zip, runs on Apple Silicon and Intel)
+| OS | File |
+| --- | --- |
+| Windows (64-bit) | `GeminiWatermarkCleaner_<version>_windows_x64_setup.exe` (or `.msi`) |
+| macOS (Apple Silicon and Intel) | `GeminiWatermarkCleaner_<version>_macos_universal.dmg` |
+
+Builds of every change are also available under **Actions → app → Artifacts**.
 
 ## First launch
 

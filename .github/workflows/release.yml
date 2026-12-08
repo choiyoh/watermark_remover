@@ -1,0 +1,82 @@
+name: release
+# Push a tag like v0.1.0 to build the Windows and macOS installers and publish
+# them as a GitHub Release. The tag must match "version" in
+# app/src-tauri/tauri.conf.json.
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: windows-latest
+            bundles: msi,nsis
+          - os: macos-latest
+            bundles: app,dmg
+            target: universal-apple-darwin
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: app
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check tag matches app version
+        run: |
+          V=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          test "v$V" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != app version v$V"; exit 1; }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target == 'universal-apple-darwin' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - run: npm ci
+      - name: Build installers
+        run: npx tauri build --bundles ${{ matrix.bundles }} ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+      - name: Verify macOS signature
+        if: runner.os == 'macOS'
+        run: |
+          APP=$(ls -d src-tauri/target/*/release/bundle/macos/*.app)
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          lipo -archs "$APP/Contents/MacOS/"*
+      - name: Collect with clean names
+        run: |
+          V=${GITHUB_REF_NAME#v}
+          mkdir -p ../dist-release
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp src-tauri/target/release/bundle/msi/*.msi "../dist-release/GeminiWatermarkCleaner_${V}_windows_x64.msi"
+            cp src-tauri/target/release/bundle/nsis/*-setup.exe "../dist-release/GeminiWatermarkCleaner_${V}_windows_x64_setup.exe"
+          else
+            cp src-tauri/target/*/release/bundle/dmg/*.dmg "../dist-release/GeminiWatermarkCleaner_${V}_macos_universal.dmg"
+          fi
+          ls -la ../dist-release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ runner.os }}
+          path: dist-release/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la dist
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "Gemini Watermark Cleaner $GITHUB_REF_NAME" \
+            --notes-file .github/release-notes.md
