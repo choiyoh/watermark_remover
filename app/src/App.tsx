@@ -1,6 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  I18n,
+  LANGS,
+  LANG_NAMES,
+  type Lang,
+  STRINGS,
+  errorText,
+  detectLang,
+  savedLang,
+  rememberLang,
+  useT,
+} from "./i18n";
 import {
   type Item,
   type Preview,
@@ -8,22 +21,36 @@ import {
   fileName,
   getPreview,
   initialPaths,
+  systemLocales,
   onItemUpdate,
   onSaveUpdate,
   processBatch,
   saveBatch,
 } from "./api";
 
-const STATUS_LABEL: Record<Item["status"], string> = {
-  waiting: "처리 중",
-  done: "제거됨",
-  clean: "워터마크 없음",
-  error: "실패",
-};
-
-const VARIANT_LABEL = { original: "원본 다운로드", "preview-copy": "미리보기 복사본" } as const;
-
 export default function App() {
+  const [lang, setLang] = useState<Lang>(() => savedLang() ?? detectLang());
+  const t = STRINGS[lang];
+
+  // Follow the OS language unless the user picked one.
+  useEffect(() => {
+    if (savedLang()) return;
+    systemLocales()
+      .then((ls) => ls.length > 0 && setLang(detectLang(ls)))
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.lang = lang;
+    document.title = t.appTitle;
+    getCurrentWindow().setTitle(t.appTitle).catch(() => {});
+  }, [lang, t]);
+
+  const changeLang = (l: Lang) => {
+    setLang(l);
+    rememberLang(l);
+  };
+
   const [items, setItems] = useState<Item[]>([]);
   const [selected, setSelected] = useState<number | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -91,7 +118,7 @@ export default function App() {
   const pickFiles = async () => {
     const r = await open({
       multiple: true,
-      filters: [{ name: "이미지", extensions: ["png", "jpg", "jpeg", "webp"] }],
+      filters: [{ name: t.imagesFilter, extensions: ["png", "jpg", "jpeg", "webp"] }],
     });
     if (r) addPaths(Array.isArray(r) ? r : [r]);
   };
@@ -107,7 +134,7 @@ export default function App() {
       c[x.status]++;
       if (x.saved) c.saved++;
     });
-    return c;
+    return { ...c, total: items.length };
   }, [items]);
 
   const saveAll = async () => {
@@ -141,46 +168,57 @@ export default function App() {
   const unsaved = items.filter((x) => x.status === "done" && !x.saved).length;
 
   return (
+    <I18n.Provider value={t}>
     <div className="app">
       <header className="toolbar">
-        <div className="brand">제미나이 워터마크 제거</div>
-        <button onClick={pickFiles}>파일 추가</button>
+        <div className="brand">{t.appTitle}</div>
+        <button onClick={pickFiles}>{t.addFiles}</button>
         {items.length > 0 && (
           <button className="ghost" onClick={clearAll}>
-            목록 비우기
+            {t.clearList}
           </button>
         )}
         <div className="spacer" />
         <div className="save-target">
-          <span className="muted">저장 위치</span>
+          <span className="muted">{t.saveTo}</span>
           <button className="link" onClick={pickOutDir} title={outDir ?? ""}>
-            {outDir ? fileName(outDir) : "원본과 같은 폴더"}
+            {outDir ? fileName(outDir) : t.sameFolder}
           </button>
           {outDir && (
             <button className="link muted" onClick={() => setOutDir(null)}>
-              기본으로
+              {t.resetFolder}
             </button>
           )}
         </div>
         <button className="primary" disabled={unsaved === 0 || saving} onClick={saveAll}>
-          {saving ? "저장 중…" : unsaved > 0 ? `${unsaved}장 저장` : "모두 저장"}
+          {saving ? t.saving : unsaved > 0 ? t.saveN(unsaved) : t.saveAll}
         </button>
+        <select
+          className="lang"
+          value={lang}
+          onChange={(e) => changeLang(e.target.value as Lang)}
+          aria-label={t.language}
+          title={t.language}
+        >
+          {LANGS.map((l) => (
+            <option key={l} value={l}>
+              {LANG_NAMES[l]}
+            </option>
+          ))}
+        </select>
       </header>
 
       {items.length === 0 ? (
         <div className={`dropzone ${dragging ? "over" : ""}`} onClick={pickFiles}>
-          <div className="dz-title">이미지나 폴더를 여기에 끌어다 놓으세요</div>
-          <div className="muted">PNG, JPEG, WebP · 여러 장 한꺼번에 가능 · 원본은 바뀌지 않아요</div>
-          <button className="primary">파일 선택</button>
+          <div className="dz-title">{t.dropTitle}</div>
+          <div className="muted">{t.dropHint}</div>
+          <button className="primary">{t.chooseFiles}</button>
         </div>
       ) : (
         <main className={`body ${dragging ? "over" : ""}`}>
           <aside className="list">
             <div className="summary">
-              {items.length}장 · 제거 {counts.done} · 없음 {counts.clean}
-              {counts.error > 0 && ` · 실패 ${counts.error}`}
-              {counts.waiting > 0 && ` · 처리 중 ${counts.waiting}`}
-              {counts.saved > 0 && ` · 저장 ${counts.saved}`}
+              {t.summary(counts).filter(Boolean).join(" · ")}
             </div>
             <ul>
               {items.map((x) => (
@@ -203,12 +241,12 @@ export default function App() {
                       {x.name}
                     </div>
                     <div className={`badge ${x.status}`}>
-                      {x.saved ? "저장됨" : STATUS_LABEL[x.status]}
+                      {x.saved ? t.saved : t.status[x.status]}
                     </div>
                   </div>
                   <button
                     className="x"
-                    title="목록에서 빼기"
+                    title={t.removeFromList}
                     onClick={(e) => {
                       e.stopPropagation();
                       removeItem(x.id);
@@ -224,10 +262,12 @@ export default function App() {
         </main>
       )}
     </div>
+    </I18n.Provider>
   );
 }
 
 function Viewer({ item }: { item: Item }) {
+  const t = useT();
   const [preview, setPreview] = useState<Preview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [split, setSplit] = useState(50);
@@ -260,43 +300,43 @@ function Viewer({ item }: { item: Item }) {
           </div>
           <div className="muted small">
             {item.width && `${item.width}×${item.height}`}
-            {item.variant && ` · ${VARIANT_LABEL[item.variant]} 워터마크`}
-            {item.saved && ` · 저장: ${item.saved}`}
-            {item.saveError && ` · ${item.saveError}`}
+            {item.variant && ` · ${t.variant[item.variant]}`}
+            {item.saved && ` · ${t.savedAt(item.saved)}`}
+            {item.saveError && ` · ${errorText(t, item.saveError)}`}
           </div>
         </div>
         {hasZoom && (
           <div className="seg">
             <button className={mode === "full" ? "on" : ""} onClick={() => setMode("full")}>
-              전체
+              {t.full}
             </button>
             <button className={mode === "zoom" ? "on" : ""} onClick={() => setMode("zoom")}>
-              로고 확대
+              {t.zoom}
             </button>
           </div>
         )}
       </div>
 
-      {item.status === "error" && <div className="notice error">{item.error}</div>}
+      {item.status === "error" && <div className="notice error">{errorText(t, item.error)}</div>}
       {item.status === "clean" && (
-        <div className="notice">이 이미지에서는 제미나이 워터마크를 찾지 못했어요. 저장하지 않아요.</div>
+        <div className="notice">{t.noWatermark}</div>
       )}
-      {error && <div className="notice error">{error}</div>}
+      {error && <div className="notice error">{errorText(t, error)}</div>}
       {!preview && !error && item.status !== "error" && <div className="spinner big" />}
 
       {preview && (mode === "full" || !hasZoom) && (
         <div className="compare">
           <div className="stack">
-            <img src={preview.before} alt="원본" draggable={false} />
+            <img src={preview.before} alt={t.before} draggable={false} />
             <img
               src={preview.after}
-              alt="결과"
+              alt={t.after}
               draggable={false}
               style={{ clipPath: `inset(0 0 0 ${split}%)` }}
             />
             <div className="divider" style={{ left: `${split}%` }} />
-            <span className="tag left">원본</span>
-            <span className="tag right">결과</span>
+            <span className="tag left">{t.before}</span>
+            <span className="tag right">{t.after}</span>
           </div>
           <input
             type="range"
@@ -304,7 +344,7 @@ function Viewer({ item }: { item: Item }) {
             max={100}
             value={split}
             onChange={(e) => setSplit(Number(e.target.value))}
-            aria-label="원본과 결과 비교"
+            aria-label={t.compareLabel}
           />
         </div>
       )}
@@ -312,12 +352,12 @@ function Viewer({ item }: { item: Item }) {
       {preview && mode === "zoom" && hasZoom && (
         <div className="zoom">
           <figure>
-            <img src={preview.zoom_before!} alt="원본 확대" />
-            <figcaption>원본</figcaption>
+            <img src={preview.zoom_before!} alt={t.beforeZoom} />
+            <figcaption>{t.before}</figcaption>
           </figure>
           <figure>
-            <img src={preview.zoom_after!} alt="결과 확대" />
-            <figcaption>결과</figcaption>
+            <img src={preview.zoom_after!} alt={t.afterZoom} />
+            <figcaption>{t.after}</figcaption>
           </figure>
         </div>
       )}

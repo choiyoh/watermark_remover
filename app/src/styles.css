@@ -384,3 +384,11 @@ button.link {
   font-weight: 700;
   font-size: 20px;
 }
+select.lang {
+  font: inherit;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 6px 8px;
+}

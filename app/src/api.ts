@@ -46,6 +46,7 @@ export interface Preview {
 type Job = { id: number; path: string };
 
 export const expandPaths = (paths: string[]) => invoke<string[]>("expand_paths", { paths });
+export const systemLocales = () => invoke<string[]>("system_locales");
 export const initialPaths = () => invoke<string[]>("initial_paths");
 export const processBatch = (jobs: Job[]) => invoke<void>("process_batch", { jobs });
 export const getPreview = (path: string) => invoke<Preview>("get_preview", { path });

@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "제미나이 워터마크 제거",
+        "title": "Gemini Watermark Cleaner",
         "width": 1200,
         "height": 780,
         "minWidth": 860,
@@ -20,7 +20,9 @@
         "dragDropEnabled": true
       }
     ],
-    "security": { "csp": null }
+    "security": {
+      "csp": null
+    }
   },
   "bundle": {
     "active": true,
@@ -31,6 +33,10 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "macOS": {
+      "signingIdentity": "-",
+      "minimumSystemVersion": "10.15"
+    }
   }
 }
