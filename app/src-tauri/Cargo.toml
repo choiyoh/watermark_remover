@@ -19,6 +19,7 @@ base64 = "0.22"
 rayon = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 gwr-engine = { path = "../../engine" }
+sys-locale = "0.3"
 
 [profile.release]
 lto = true

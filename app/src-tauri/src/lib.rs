@@ -55,6 +55,14 @@ fn expand_paths(paths: Vec<String>) -> Vec<String> {
     out
 }
 
+/// The device's preferred languages (BCP 47 tags), most preferred first.
+/// Read from the OS directly because some WebViews (macOS WKWebView) report
+/// en-US regardless of the system language.
+#[tauri::command]
+fn system_locales() -> Vec<String> {
+    sys_locale::get_locales().collect()
+}
+
 /// Files passed on the command line (e.g. "Open with" on Windows).
 #[tauri::command]
 fn initial_paths() -> Vec<String> {
@@ -104,7 +112,7 @@ fn encode(img: &DynamicImage, fmt: ImageFormat) -> Result<String, String> {
 }
 
 fn load_and_process(path: &str) -> Result<(DynamicImage, gwr_engine::Outcome), String> {
-    let img = image::open(path).map_err(|e| format!("이미지를 열 수 없어요: {e}"))?;
+    let img = image::open(path).map_err(|e| format!("open_failed: {e}"))?;
     let out = process(&img, DEFAULT_THRESHOLD);
     Ok((img, out))
 }
@@ -207,11 +215,15 @@ fn output_path(src: &Path, dir: &Path) -> PathBuf {
     p
 }
 
+fn save_err(e: impl std::fmt::Display) -> String {
+    format!("save_failed: {e}")
+}
+
 fn save_one(path: &str, out_dir: Option<&str>) -> Result<String, String> {
     let src = Path::new(path);
     let (_, out) = load_and_process(path)?;
     if out.detection.is_none() {
-        return Err("워터마크가 없어서 저장하지 않았어요".into());
+        return Err("no_watermark".into());
     }
     let dir = match out_dir {
         Some(d) => PathBuf::from(d),
@@ -220,15 +232,15 @@ fn save_one(path: &str, out_dir: Option<&str>) -> Result<String, String> {
     let dst = output_path(src, &dir);
     match ImageFormat::from_path(&dst) {
         Ok(ImageFormat::Jpeg) => {
-            let f = std::fs::File::create(&dst).map_err(|e| e.to_string())?;
+            let f = std::fs::File::create(&dst).map_err(save_err)?;
             let mut w = std::io::BufWriter::new(f);
             let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, 95);
             out.image
                 .to_rgb8()
                 .write_with_encoder(enc)
-                .map_err(|e| e.to_string())?;
+                .map_err(save_err)?;
         }
-        _ => out.image.save(&dst).map_err(|e| e.to_string())?,
+        _ => out.image.save(&dst).map_err(save_err)?,
     }
     Ok(dst.to_string_lossy().into_owned())
 }
@@ -267,6 +279,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             expand_paths,
             initial_paths,
+            system_locales,
             process_batch,
             get_preview,
             save_batch
