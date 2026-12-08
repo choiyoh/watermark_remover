@@ -20,12 +20,14 @@ Solo se elimina el logotipo visible. La marca de agua invisible de Google (Synth
 
 ## Descarga
 
-Los instaladores se generan con GitHub Actions.
+Descarga el instalador más reciente en la **[página de versiones (Releases)](https://github.com/choiyoh/watermark_remover/releases/latest)**.
 
-1. Abre la pestaña **Actions** del repositorio y elige el flujo de trabajo **app**.
-2. Abre la ejecución correcta más reciente y descarga desde **Artifacts**, al final de la página.
-   - Windows: `installer-Windows` (dentro del zip, `.msi` o `-setup.exe`)
-   - macOS: `installer-macOS` (dentro del zip, `.dmg`; funciona en Apple Silicon e Intel)
+| Sistema | Archivo |
+| --- | --- |
+| Windows (64 bits) | `GeminiWatermarkCleaner_<versión>_windows_x64_setup.exe` (o `.msi`) |
+| macOS (Apple Silicon e Intel) | `GeminiWatermarkCleaner_<versión>_macos_universal.dmg` |
+
+Las compilaciones de cada cambio también están en **Actions → app → Artifacts**.
 
 ## Primer inicio
 

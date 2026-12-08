@@ -20,12 +20,14 @@
 
 ## 다운로드
 
-설치 파일은 GitHub Actions에서 만들어져요.
+[릴리스 페이지](https://github.com/choiyoh/watermark_remover/releases/latest)에서 최신 설치 파일을 받으세요.
 
-1. 저장소의 **Actions** 탭에서 **app** 워크플로를 고르세요.
-2. 가장 최근에 성공한 실행을 열고, 페이지 맨 아래 **Artifacts**에서 받으세요.
-   - Windows: `installer-Windows` (zip 안에 `.msi` 또는 `-setup.exe`)
-   - macOS: `installer-macOS` (zip 안에 `.dmg`, Apple Silicon과 Intel 모두 지원)
+| OS | 파일 |
+| --- | --- |
+| Windows (64비트) | `GeminiWatermarkCleaner_<버전>_windows_x64_setup.exe` (또는 `.msi`) |
+| macOS (Apple Silicon, Intel) | `GeminiWatermarkCleaner_<버전>_macos_universal.dmg` |
+
+변경할 때마다 만들어지는 빌드는 **Actions → app → Artifacts**에서도 받을 수 있어요.
 
 ## 처음 실행할 때
 
