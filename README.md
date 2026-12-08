@@ -1,18 +1,64 @@
-# watermark_remover
+# Gemini Watermark Cleaner
 
-Desktop app (Windows, macOS) that removes the visible Gemini sparkle watermark from images generated in the Gemini app. Batch upload, automatic detection, and clean removal. Planned stack: Tauri 2 + Rust.
+**English** · [한국어](README.ko.md) · [日本語](README.ja.md) · [中文](README.zh-CN.md) · [Español](README.es.md)
 
-Only the visible logo is removed. The invisible SynthID watermark is out of scope and left intact.
+A desktop app for Windows and macOS that removes the visible Gemini sparkle logo from images made in the Gemini app. Drop in many images at once; each one is checked automatically and the logo is removed cleanly.
 
-## Status
+![App screenshot](docs/m2_app_compare.png)
 
-- M0 (watermark analysis): done, see [docs/m0-watermark-analysis.md](docs/m0-watermark-analysis.md)
-- M1 (processing engine): Rust engine and `gwr` CLI in `engine/`
-- M2 (desktop app): Tauri 2 + React app in `app/`
+## Features
 
-## Desktop app
+- **Batch processing**: drag in many images or whole folders at once (PNG, JPEG, WebP).
+- **Automatic detection**: tells the original download (96 px logo) apart from a copy taken from the preview (48 px logo) and handles both. Images without the logo are left alone.
+- **Clean removal**: the logo is a semi-transparent white overlay, so the app calculates the original pixels back instead of painting over them. The result is almost identical to the image before the logo was added.
+- **Before/after check**: compare with a slider, or zoom into the logo area.
+- **Safe saving**: saves `name_clean.ext` next to the original or into a folder you choose. Originals are never changed or overwritten.
+- **Offline**: everything runs on your computer. Nothing is uploaded.
+- **Five languages**: Korean, English, Japanese, Chinese and Spanish, following your system language. You can change it in the top-right menu.
 
-Drag images or folders onto the window (or use 파일 추가). Each image is checked in the background; the list shows 제거됨 / 워터마크 없음 / 실패. Select one to compare before and after with a slider, or zoom into the logo area. 저장 writes `<name>_clean.<ext>` next to the original (or into a chosen folder) and never overwrites anything.
+Only the visible logo is removed. Google's invisible SynthID watermark is out of scope and stays in the image.
+
+## Download
+
+Installers are built by GitHub Actions.
+
+1. Open the repository's **Actions** tab and choose the **app** workflow.
+2. Open the latest successful run and download from **Artifacts** at the bottom of the page.
+   - Windows: `installer-Windows` (`.msi` or `-setup.exe` inside the zip)
+   - macOS: `installer-macOS` (`.dmg` inside the zip, runs on Apple Silicon and Intel)
+
+## First launch
+
+The app is not signed with a paid certificate, so the system warns you the first time.
+
+- **Windows**: if SmartScreen appears, click **More info** → **Run anyway**.
+- **macOS**: move the app to Applications and open it. If you are told the developer cannot be verified, go to **System Settings → Privacy & Security** and click **Open Anyway**.
+  - If an older build says the app **is damaged**, run this in Terminal and open it again:
+    ```sh
+    xattr -cr "/Applications/Gemini Watermark Cleaner.app"
+    ```
+
+## How to use
+
+1. Drag images or folders onto the window, or click **Add files**.
+2. The list shows each image's status: **Removed**, **No watermark** or **Failed**.
+3. Click an image to compare before and after. **Logo close-up** shows the logo area enlarged.
+4. Choose where to save under **Save to** if needed (default: same folder as the original), then click **Save**.
+
+## How it works
+
+Gemini blends a white logo into the bottom-right corner: `result = α × 255 + (1 − α) × original`. The app knows the logo's transparency map (α), finds where the logo is, and computes `original = (result − α × 255) / (1 − α)`.
+
+| Type | Logo size | Margin from right and bottom | Opacity |
+| --- | --- | --- | --- |
+| Original download | 96 × 96 px | 64 px | about 50% |
+| Copy from preview | 48 × 48 px | 96 px | about 30% |
+
+Details are in [docs/m0-watermark-analysis.md](docs/m0-watermark-analysis.md).
+
+## Build from source
+
+Requirements: [Rust](https://rustup.rs) (stable), Node.js 22. On Linux also `libwebkit2gtk-4.1-dev libsoup-3.0-dev librsvg2-dev`.
 
 ```sh
 cd app
@@ -21,22 +67,24 @@ npx tauri dev      # run in development
 npx tauri build    # build an installer for this OS
 ```
 
-Linux needs `libwebkit2gtk-4.1-dev libsoup-3.0-dev librsvg2-dev`. Installers for Windows (.msi, .exe) and macOS (.dmg) are built by the `app` GitHub Actions workflow and attached to each run as artifacts. They are not signed with a paid certificate, so Windows SmartScreen and macOS Gatekeeper will warn on first launch. The macOS app is ad-hoc signed and universal (Apple Silicon and Intel). On first launch macOS says it cannot verify the developer: open System Settings > Privacy & Security and click Open Anyway. If an older build says the app is damaged, run `xattr -cr "/Applications/Gemini Watermark Cleaner.app"`.
-
-## Try the engine (CLI)
+There is also a command-line tool that uses the same engine:
 
 ```sh
 cd engine
 cargo run --release -- -o out/ image1.png image2.jpg
 ```
 
-It detects the logo (original download: 96 px, 64 px margin; preview copy: 48 px, 96 px margin), removes it by reverse alpha blending, and writes `<name>_clean.<ext>`. Images without the logo are skipped.
+## Project layout
 
-## Python prototype
+| Path | Contents |
+| --- | --- |
+| `app/` | Desktop app (Tauri 2 + React). UI strings are in `app/src/i18n.ts` |
+| `engine/` | Detection and removal engine (Rust) and the `gwr` CLI |
+| `assets/` | Logo transparency maps |
+| `docs/` | Watermark analysis and screenshots |
+| `prototype/` | First Python prototype |
 
-```sh
-pip install pillow numpy
-python prototype/remove_watermark.py image1.png image2.png
-```
+## Notes
 
-Each input gets a `<name>_clean.png` beside it. Originals are never overwritten.
+- Use it only on images you made yourself, and follow Gemini's terms of service.
+- If Gemini changes the logo's look or position, detection may stop working until the app is updated.
