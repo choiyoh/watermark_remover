@@ -1,6 +1,8 @@
 name: release
-# Push a tag like v0.1.0 to build the Windows and macOS installers and publish
-# them as a GitHub Release. The tag must match "version" in
+# Build the Windows and macOS installers and attach them to a GitHub Release.
+# Either push a tag like v0.1.0, or on GitHub open Releases > Draft a new
+# release, type a new tag v0.1.0 targeting main and publish; the files are
+# attached about 15 minutes later. The tag must match "version" in
 # app/src-tauri/tauri.conf.json.
 on:
   push:
@@ -77,6 +79,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ls -la dist
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --title "Gemini Watermark Cleaner $GITHUB_REF_NAME" \
-            --notes-file .github/release-notes.md
+          TITLE="Gemini Watermark Cleaner $GITHUB_REF_NAME"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            # Release was created on the GitHub web page: attach the files to it.
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+            gh release edit "$GITHUB_REF_NAME" --title "$TITLE" --notes-file .github/release-notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --title "$TITLE" --notes-file .github/release-notes.md
+          fi
