@@ -9,7 +9,7 @@ export interface Item {
   path: string;
   name: string;
   status: Status;
-  variant?: "original" | "preview-copy" | null;
+  variant?: "original" | "preview-copy" | "flow" | null;
   score?: number | null;
   width?: number;
   height?: number;

@@ -4,15 +4,18 @@
 //! Given the alpha map `a`, the original is `orig = (out - a * 255) / (1 - a)`.
 //! Only the visible logo is handled. The invisible SynthID watermark is out of scope.
 
+use image::imageops::{self, FilterType};
 use image::{DynamicImage, ImageBuffer, Luma, Rgba, RgbaImage};
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 const LOGO_VALUE: f32 = 255.0;
 const MAX_ALPHA: f32 = 0.99;
 /// How far (px) around the expected position to search.
 const SEARCH_RADIUS: i64 = 6;
-/// Minimum detection score to treat the logo as present.
-pub const DEFAULT_THRESHOLD: f32 = 0.5;
+/// Minimum detection score to treat the logo as present. Real logos score
+/// 0.93 or more; logo-free images measured stay below 0.55.
+pub const DEFAULT_THRESHOLD: f32 = 0.8;
 
 /// A known way Gemini places the logo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,15 +24,21 @@ pub enum Variant {
     Original,
     /// Copied from the Gemini preview: 48 px logo, 96 px margin, alpha 0.30.
     PreviewCopy,
+    /// Nano Banana images saved from Google Flow: a fatter star in a 112 px box,
+    /// 200 px margin, alpha 0.33 (measured on 2720x1530 images).
+    Flow,
 }
 
 impl Variant {
-    pub const ALL: [Variant; 2] = [Variant::Original, Variant::PreviewCopy];
+    pub const ALL: [Variant; 3] = [Variant::Original, Variant::PreviewCopy, Variant::Flow];
+    /// Distinct logo shapes, used when searching at other sizes and positions.
+    const SHAPES: [Variant; 2] = [Variant::Original, Variant::Flow];
 
     pub fn name(self) -> &'static str {
         match self {
             Variant::Original => "original",
             Variant::PreviewCopy => "preview-copy",
+            Variant::Flow => "flow",
         }
     }
 
@@ -37,12 +46,14 @@ impl Variant {
         match self {
             Variant::Original => 64,
             Variant::PreviewCopy => 96,
+            Variant::Flow => 200,
         }
     }
 
     fn alpha(self) -> &'static AlphaMap {
         static ORIGINAL: OnceLock<AlphaMap> = OnceLock::new();
         static PREVIEW: OnceLock<AlphaMap> = OnceLock::new();
+        static FLOW: OnceLock<AlphaMap> = OnceLock::new();
         match self {
             Variant::Original => ORIGINAL.get_or_init(|| {
                 AlphaMap::from_png(include_bytes!("../../assets/gemini_alpha_96.png"))
@@ -50,15 +61,21 @@ impl Variant {
             Variant::PreviewCopy => PREVIEW.get_or_init(|| {
                 AlphaMap::from_png(include_bytes!("../../assets/gemini_alpha_48_black.png"))
             }),
+            Variant::Flow => FLOW.get_or_init(|| {
+                AlphaMap::from_png(include_bytes!("../../assets/flow_alpha_112.png"))
+            }),
         }
     }
 }
 
 /// Per-pixel logo opacity, plus a weight map that marks the logo's edges.
+#[derive(Clone)]
 pub struct AlphaMap {
     size: usize,
     a: Vec<f32>,
     edge: Vec<f32>,
+    /// sum of the squared alpha gradient: the outline response of a pure logo.
+    edge_power: f32,
 }
 
 impl AlphaMap {
@@ -69,8 +86,48 @@ impl AlphaMap {
         let size = img.width() as usize;
         assert_eq!(size, img.height() as usize, "alpha map must be square");
         let a: Vec<f32> = img.pixels().map(|p| p.0[0] as f32 / 65535.0).collect();
+        Self::new(size, a)
+    }
+
+    fn new(size: usize, a: Vec<f32>) -> Self {
         let edge = edge_weights(&a, size);
-        AlphaMap { size, a, edge }
+        let mut edge_power = 0.0;
+        for y in 0..size {
+            for x in 0..size {
+                let i = y * size + x;
+                if x + 1 < size {
+                    edge_power += (a[i + 1] - a[i]).powi(2);
+                }
+                if y + 1 < size {
+                    edge_power += (a[i + size] - a[i]).powi(2);
+                }
+            }
+        }
+        AlphaMap {
+            size,
+            a,
+            edge,
+            edge_power,
+        }
+    }
+
+    /// The same logo resampled to an `n` x `n` box.
+    fn scaled(&self, n: usize) -> AlphaMap {
+        let src: ImageBuffer<Luma<f32>, Vec<f32>> =
+            ImageBuffer::from_raw(self.size as u32, self.size as u32, self.a.clone())
+                .expect("alpha buffer");
+        let dst = imageops::resize(&src, n as u32, n as u32, FilterType::Triangle);
+        Self::new(n, dst.into_raw().into_iter().map(|v| v.max(0.0)).collect())
+    }
+}
+
+/// The alpha map of `v` at `n` px: the stored one, or a resampled copy.
+fn map_at(v: Variant, n: u32) -> Cow<'static, AlphaMap> {
+    let m = v.alpha();
+    if m.size == n as usize {
+        Cow::Borrowed(m)
+    } else {
+        Cow::Owned(m.scaled(n as usize))
     }
 }
 
@@ -113,56 +170,71 @@ fn luma(p: &Rgba<u8>) -> f32 {
     0.299 * p.0[0] as f32 + 0.587 * p.0[1] as f32 + 0.114 * p.0[2] as f32
 }
 
-/// Edge energy along the logo outline, before and after removing it with `gain`.
-fn edge_energy(img: &RgbaImage, map: &AlphaMap, x0: i64, y0: i64, gain: f32) -> (f32, f32) {
+/// How much the logo's outline shows in the image after removing it with
+/// `gain`, relative to how much a logo of that strength should show.
+///
+/// The outline response is the image gradient projected on the alpha map's
+/// gradient. A white logo makes every outline pixel brighter on the inside,
+/// so it adds about `gain * |grad a|^2 * (255 - background)` per pixel, while
+/// texture points every which way and mostly cancels out. That keeps busy
+/// backgrounds (grass, hair) from hiding a faint logo.
+///
+/// Each quadrant of the box is scored on its own as
+/// 1 - |response after removal| / expected response, and the scores are
+/// averaged: a real logo clears all four, while texture that happens to look
+/// like a logo outline rarely does. About 1.0 = the outline vanishes,
+/// <= 0 = there was no logo to remove.
+fn score_at(img: &RgbaImage, map: &AlphaMap, x0: i64, y0: i64, gain: f32) -> f32 {
     let n = map.size;
-    let mut before = vec![0.0f32; n * n];
     let mut after = vec![0.0f32; n * n];
     for y in 0..n {
         for x in 0..n {
             let v = luma(img.get_pixel((x0 + x as i64) as u32, (y0 + y as i64) as u32));
             let a = (map.a[y * n + x] * gain).min(MAX_ALPHA);
-            before[y * n + x] = v;
             after[y * n + x] = (v - a * LOGO_VALUE) / (1.0 - a);
         }
     }
-    let energy = |g: &[f32]| {
-        let mut e = 0.0;
-        for y in 0..n {
-            for x in 0..n {
-                let i = y * n + x;
-                let w = map.edge[i];
-                if w == 0.0 {
-                    continue;
-                }
-                let gx = if x + 1 < n {
-                    (g[i + 1] - g[i]).abs()
-                } else {
-                    0.0
-                };
-                let gy = if y + 1 < n {
-                    (g[i + n] - g[i]).abs()
-                } else {
-                    0.0
-                };
-                e += w * (gx + gy);
+    let mut resp = [0.0f32; 4];
+    let mut expected = [0.0f32; 4];
+    for y in 0..n {
+        for x in 0..n {
+            let i = y * n + x;
+            if map.edge[i] == 0.0 {
+                continue;
+            }
+            let q = usize::from(x >= n / 2) + 2 * usize::from(y >= n / 2);
+            let mut pair = |j: usize| {
+                let da = map.a[j] - map.a[i];
+                resp[q] += da * (after[j] - after[i]);
+                let bg = 0.5 * (after[i] + after[j]);
+                expected[q] += gain * da * da * (LOGO_VALUE - bg).max(0.0);
+            };
+            if x + 1 < n {
+                pair(i + 1);
+            }
+            if y + 1 < n {
+                pair(i + n);
             }
         }
-        e
-    };
-    (energy(&before), energy(&after))
-}
-
-fn score_at(img: &RgbaImage, map: &AlphaMap, x0: i64, y0: i64, gain: f32) -> f32 {
-    let (b, a) = edge_energy(img, map, x0, y0, gain);
-    if b <= f32::EPSILON {
-        return 0.0;
     }
-    1.0 - a / b
+    let floor = 1e-3 * map.edge_power * LOGO_VALUE / 4.0;
+    let mut total = 0.0;
+    for q in 0..4 {
+        // Near-white backgrounds hide the logo completely.
+        if expected[q] <= floor {
+            return 0.0;
+        }
+        total += 1.0 - (resp[q].abs() / expected[q]).min(2.0);
+    }
+    total / 4.0
 }
 
 /// Find the logo. Returns the best candidate even if its score is low; compare
 /// `score` against a threshold (see [`DEFAULT_THRESHOLD`]).
+///
+/// The known placements are tried first. If none of them fits, the logo
+/// shapes are searched at other sizes and margins, which covers resized images
+/// and resolutions not measured yet.
 pub fn detect(img: &RgbaImage) -> Option<Detection> {
     let (w, h) = (img.width() as i64, img.height() as i64);
     let mut best: Option<Detection> = None;
@@ -170,44 +242,181 @@ pub fn detect(img: &RgbaImage) -> Option<Detection> {
         let map = v.alpha();
         let n = map.size as i64;
         let (ex, ey) = (w - v.margin() - n, h - v.margin() - n);
-        for dy in -SEARCH_RADIUS..=SEARCH_RADIUS {
-            for dx in -SEARCH_RADIUS..=SEARCH_RADIUS {
-                let (x0, y0) = (ex + dx, ey + dy);
-                if x0 < 0 || y0 < 0 || x0 + n > w || y0 + n > h {
-                    continue;
-                }
-                let s = score_at(img, map, x0, y0, 1.0);
-                if best.is_none_or(|b| s > b.score) {
-                    best = Some(Detection {
-                        variant: v,
-                        x: x0 as u32,
-                        y: y0 as u32,
-                        size: n as u32,
-                        gain: 1.0,
-                        score: s,
-                    });
-                }
-            }
-        }
+        consider(&mut best, img, v, map, ex, ey, SEARCH_RADIUS);
     }
-    // Refine the strength at the best position.
     if let Some(d) = best.as_mut() {
-        let map = d.variant.alpha();
-        for step in 0..=20 {
-            let g = 0.8 + step as f32 * 0.02;
-            let s = score_at(img, map, d.x as i64, d.y as i64, g);
-            if s > d.score {
-                d.score = s;
-                d.gain = g;
-            }
+        refine_gain(img, d, 0.8, 1.2);
+    }
+    if best.is_none_or(|b| b.score < DEFAULT_THRESHOLD)
+        && let Some(mut d) = scaled_search(img)
+    {
+        refine_gain(img, &mut d, 1.0 - SCALED_GAIN, 1.0 + SCALED_GAIN);
+        // Many more boxes were tried, so ask for a cleaner fit.
+        if d.score < SCALED_MIN_SCORE {
+            d.score = d.score.min(0.0);
+        }
+        if best.is_none_or(|b| d.score > b.score) {
+            best = Some(d);
         }
     }
     best
 }
 
+/// Score every position within `radius` of (`ex`, `ey`) and keep the best.
+fn consider(
+    best: &mut Option<Detection>,
+    img: &RgbaImage,
+    v: Variant,
+    map: &AlphaMap,
+    ex: i64,
+    ey: i64,
+    radius: i64,
+) {
+    let (w, h) = (img.width() as i64, img.height() as i64);
+    let n = map.size as i64;
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            let (x0, y0) = (ex + dx, ey + dy);
+            if x0 < 0 || y0 < 0 || x0 + n > w || y0 + n > h {
+                continue;
+            }
+            let s = score_at(img, map, x0, y0, 1.0);
+            if best.is_none_or(|b| s > b.score) {
+                *best = Some(Detection {
+                    variant: v,
+                    x: x0 as u32,
+                    y: y0 as u32,
+                    size: n as u32,
+                    gain: 1.0,
+                    score: s,
+                });
+            }
+        }
+    }
+}
+
+/// Fit the strength at the detected position.
+fn refine_gain(img: &RgbaImage, d: &mut Detection, lo: f32, hi: f32) {
+    let map = map_at(d.variant, d.size);
+    let steps = ((hi - lo) / 0.02).round() as i32;
+    for step in 0..=steps {
+        let g = lo + step as f32 * 0.02;
+        let s = score_at(img, &map, d.x as i64, d.y as i64, g);
+        if s > d.score {
+            d.score = s;
+            d.gain = g;
+        }
+    }
+}
+
+/// Smallest and largest logo box tried by the scaled search, and its step.
+const SCALED_MIN: usize = 40;
+const SCALED_MAX: usize = 200;
+const SCALED_STEP: usize = 4;
+/// Strength range (around the stored alpha) allowed at other sizes.
+const SCALED_GAIN: f32 = 0.25;
+/// Score a scaled match needs, a bit above [`DEFAULT_THRESHOLD`] because many
+/// more boxes are tried. A half-size Flow image measured 0.93.
+const SCALED_MIN_SCORE: f32 = 0.85;
+/// How many coarse candidates get the fine search.
+const SCALED_KEEP: usize = 6;
+
+/// Look for a logo shape at any size in the bottom-right corner, with equal
+/// right and bottom margins (true for every placement seen so far).
+/// A coarse pass ranks boxes by how well the image gradients line up with the
+/// logo outline, then the best few are searched pixel by pixel with the score.
+fn scaled_search(img: &RgbaImage) -> Option<Detection> {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let short = w.min(h);
+    let lum: Vec<f32> = img.pixels().map(luma).collect();
+    // Image gradients, so smooth shading does not count as a match.
+    let mut gx = vec![0.0f32; w * h];
+    let mut gy = vec![0.0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            if x + 1 < w {
+                gx[i] = lum[i + 1] - lum[i];
+            }
+            if y + 1 < h {
+                gy[i] = lum[i + w] - lum[i];
+            }
+        }
+    }
+    // (correlation, variant, size, margin)
+    let mut coarse: Vec<(f32, Variant, usize, usize)> = Vec::new();
+    for v in Variant::SHAPES {
+        let mut n = SCALED_MIN;
+        while n <= SCALED_MAX.min(short / 2) {
+            let map = v.alpha().scaled(n);
+            let outline = outline(&map, w);
+            let mut m = 0;
+            while n + m <= short / 2 {
+                let origin = (h - m - n) * w + (w - m - n);
+                let c = gradient_correlation(&gx, &gy, &outline, origin);
+                coarse.push((c, v, n, m));
+                m += SCALED_STEP;
+            }
+            n += SCALED_STEP;
+        }
+    }
+    coarse.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut best: Option<Detection> = None;
+    for &(_, v, n, m) in coarse.iter().take(SCALED_KEEP) {
+        let lo = n.saturating_sub(SCALED_STEP - 1).max(SCALED_MIN / 2);
+        for size in lo..n + SCALED_STEP {
+            let map = v.alpha().scaled(size);
+            let shift = (size as i64 - n as i64) / 2;
+            let (ex, ey) = ((w - m - n) as i64 - shift, (h - m - n) as i64 - shift);
+            consider(&mut best, img, v, &map, ex, ey, SCALED_STEP as i64);
+        }
+    }
+    best
+}
+
+/// The logo's outline as (offset in an image of width `stride`, d alpha/dx,
+/// d alpha/dy), normalized to unit length.
+fn outline(map: &AlphaMap, stride: usize) -> Vec<(usize, f32, f32)> {
+    let n = map.size;
+    let mut pts = Vec::new();
+    let mut norm = 0.0f32;
+    for y in 0..n - 1 {
+        for x in 0..n - 1 {
+            let i = y * n + x;
+            let (ax, ay) = (map.a[i + 1] - map.a[i], map.a[i + n] - map.a[i]);
+            if ax != 0.0 || ay != 0.0 {
+                pts.push((y * stride + x, ax, ay));
+                norm += ax * ax + ay * ay;
+            }
+        }
+    }
+    let k = 1.0 / norm.sqrt().max(1e-6);
+    pts.iter().map(|&(o, ax, ay)| (o, ax * k, ay * k)).collect()
+}
+
+/// Cosine similarity between the logo outline and the image gradients under it.
+fn gradient_correlation(
+    gx: &[f32],
+    gy: &[f32],
+    outline: &[(usize, f32, f32)],
+    origin: usize,
+) -> f32 {
+    let (mut dot, mut power) = (0.0f32, 0.0f32);
+    for &(o, ax, ay) in outline {
+        let (x, y) = (gx[origin + o], gy[origin + o]);
+        dot += ax * x + ay * y;
+        power += x * x + y * y;
+    }
+    if power <= 0.0 {
+        0.0
+    } else {
+        dot / power.sqrt()
+    }
+}
+
 /// Remove the logo in place at a detected position.
 pub fn remove(img: &mut RgbaImage, d: &Detection) {
-    let map = d.variant.alpha();
+    let map = map_at(d.variant, d.size);
     let n = map.size;
     for y in 0..n {
         for x in 0..n {
