@@ -8,8 +8,8 @@ Aplicación de escritorio para Windows y macOS que elimina el logotipo de destel
 
 ## Funciones
 
-- **Procesamiento por lotes**: arrastra muchas imágenes o carpetas completas a la vez (PNG, JPEG, WebP).
-- **Detección automática**: distingue la descarga original (logotipo de 96 px) de una copia tomada de la vista previa (logotipo de 48 px) y procesa ambas. También funciona con imágenes de Nano Banana guardadas desde Google Flow (un logotipo con otra forma y más alejado de la esquina), y en imágenes redimensionadas busca otros tamaños de logotipo. Las imágenes sin logotipo no se tocan.
+- **Procesamiento por lotes**: arrastra muchas imágenes o carpetas completas a la vez (PNG, JPEG, WebP, GIF). En los GIF animados se conservan los fotogramas, la velocidad y los colores; solo cambian los píxeles del logotipo.
+- **Detección automática**: distingue la descarga original (logotipo de 96 px) de una copia tomada de la vista previa (logotipo de 48 px) y procesa ambas. También funciona con imágenes de Nano Banana guardadas desde Google Flow (un logotipo con otra forma y más alejado de la esquina), y en imágenes redimensionadas busca otros tamaños de logotipo. Si el logotipo quedó estampado dos veces (pasa al regenerar en Gemini), se eliminan ambos. Las imágenes sin logotipo no se tocan.
 - **Eliminación limpia**: el logotipo es un blanco semitransparente superpuesto, así que la app recalcula los píxeles originales en lugar de pintar encima. El resultado es casi idéntico a la imagen antes del logotipo.
 - **Comparación antes/después**: compara con un control deslizante o amplía la zona del logotipo.
 - **Guardado seguro**: guarda `nombre_clean.ext` junto al original o en la carpeta que elijas. Los originales nunca se modifican ni se sobrescriben.
@@ -56,6 +56,7 @@ Gemini mezcla un logotipo blanco en la esquina inferior derecha: `resultado = α
 | Descarga original | 96 × 96 px | 64 px | aprox. 50 % |
 | Copia de la vista previa | 48 × 48 px | 96 px | aprox. 30 % |
 | Google Flow (Nano Banana, 2720 × 1530) | caja de 112 × 112 px, estrella más gruesa | 200 px | aprox. 33 % |
+| GIF de Gemini (640 × 360) | 24 × 24 px | 48 px | aprox. 30 % |
 
 Si ninguno encaja (por ejemplo, una imagen redimensionada), la app busca tamaños de logotipo de 40 a 200 px con el mismo margen derecho e inferior.
 

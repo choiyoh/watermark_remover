@@ -5,7 +5,8 @@
 //! of large images stays light.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use gwr_engine::{DEFAULT_THRESHOLD, Detection, process};
+use gwr_engine::animation::process_gif;
+use gwr_engine::{DEFAULT_THRESHOLD, Detection, Outcome, process};
 use image::{DynamicImage, ImageFormat, imageops::FilterType};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter};
 
-const IMAGE_EXTS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
+const IMAGE_EXTS: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"];
 const THUMB_SIZE: u32 = 160;
 const PREVIEW_SIZE: u32 = 1600;
 /// Extra pixels shown around the logo in the zoomed view.
@@ -111,10 +112,42 @@ fn encode(img: &DynamicImage, fmt: ImageFormat) -> Result<String, String> {
     ))
 }
 
-fn load_and_process(path: &str) -> Result<(DynamicImage, gwr_engine::Outcome), String> {
+/// One processed file. For a GIF, `before` and `out.image` show its first
+/// frame and `gif` holds the cleaned file.
+struct Loaded {
+    before: DynamicImage,
+    out: Outcome,
+    gif: Option<Vec<u8>>,
+}
+
+fn is_gif(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
+}
+
+fn load_and_process(path: &str) -> Result<Loaded, String> {
+    if is_gif(path) {
+        let bytes = std::fs::read(path).map_err(|e| format!("open_failed: {e}"))?;
+        let g = process_gif(&bytes, DEFAULT_THRESHOLD).map_err(|e| format!("open_failed: {e}"))?;
+        return Ok(Loaded {
+            before: DynamicImage::ImageRgba8(g.first_before),
+            out: Outcome {
+                image: DynamicImage::ImageRgba8(g.first_after),
+                detection: g.detections.first().copied(),
+                detections: g.detections,
+                best: g.best,
+            },
+            gif: g.data,
+        });
+    }
     let img = image::open(path).map_err(|e| format!("open_failed: {e}"))?;
     let out = process(&img, DEFAULT_THRESHOLD);
-    Ok((img, out))
+    Ok(Loaded {
+        before: img,
+        out,
+        gif: None,
+    })
 }
 
 fn analyze(job: &Job) -> ItemUpdate {
@@ -125,7 +158,9 @@ fn analyze(job: &Job) -> ItemUpdate {
             error: Some(e),
             ..Default::default()
         },
-        Ok((img, out)) => {
+        Ok(Loaded {
+            before: img, out, ..
+        }) => {
             let thumb = out.image.thumbnail(THUMB_SIZE, THUMB_SIZE);
             ItemUpdate {
                 id: job.id,
@@ -179,7 +214,9 @@ fn zoom_crop(img: &DynamicImage, d: &Detection) -> DynamicImage {
 #[tauri::command]
 async fn get_preview(path: String) -> Result<Preview, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let (img, out) = load_and_process(&path)?;
+        let Loaded {
+            before: img, out, ..
+        } = load_and_process(&path)?;
         let small = |i: &DynamicImage| i.resize(PREVIEW_SIZE, PREVIEW_SIZE, FilterType::Triangle);
         let (zb, za) = match &out.detection {
             Some(d) => (
@@ -221,7 +258,7 @@ fn save_err(e: impl std::fmt::Display) -> String {
 
 fn save_one(path: &str, out_dir: Option<&str>) -> Result<String, String> {
     let src = Path::new(path);
-    let (_, out) = load_and_process(path)?;
+    let Loaded { out, gif, .. } = load_and_process(path)?;
     if out.detection.is_none() {
         return Err("no_watermark".into());
     }
@@ -230,6 +267,10 @@ fn save_one(path: &str, out_dir: Option<&str>) -> Result<String, String> {
         None => src.parent().map(Path::to_path_buf).unwrap_or_default(),
     };
     let dst = output_path(src, &dir);
+    if let Some(data) = gif {
+        std::fs::write(&dst, data).map_err(save_err)?;
+        return Ok(dst.to_string_lossy().into_owned());
+    }
     match ImageFormat::from_path(&dst) {
         Ok(ImageFormat::Jpeg) => {
             let f = std::fs::File::create(&dst).map_err(save_err)?;

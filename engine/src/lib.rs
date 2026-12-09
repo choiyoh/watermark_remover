@@ -4,6 +4,8 @@
 //! Given the alpha map `a`, the original is `orig = (out - a * 255) / (1 - a)`.
 //! Only the visible logo is handled. The invisible SynthID watermark is out of scope.
 
+pub mod animation;
+
 use image::imageops::{self, FilterType};
 use image::{DynamicImage, ImageBuffer, Luma, Rgba, RgbaImage};
 use std::borrow::Cow;
@@ -27,10 +29,18 @@ pub enum Variant {
     /// Nano Banana images saved from Google Flow: a fatter star in a 112 px box,
     /// 200 px margin, alpha 0.33 (measured on 2720x1530 images).
     Flow,
+    /// Animated GIFs from Gemini (640x360): the Gemini logo in a 24 px box,
+    /// 48 px margin, alpha 0.30.
+    Gif,
 }
 
 impl Variant {
-    pub const ALL: [Variant; 3] = [Variant::Original, Variant::PreviewCopy, Variant::Flow];
+    pub const ALL: [Variant; 4] = [
+        Variant::Original,
+        Variant::PreviewCopy,
+        Variant::Flow,
+        Variant::Gif,
+    ];
     /// Distinct logo shapes, used when searching at other sizes and positions.
     const SHAPES: [Variant; 2] = [Variant::Original, Variant::Flow];
 
@@ -39,6 +49,7 @@ impl Variant {
             Variant::Original => "original",
             Variant::PreviewCopy => "preview-copy",
             Variant::Flow => "flow",
+            Variant::Gif => "gif",
         }
     }
 
@@ -47,6 +58,7 @@ impl Variant {
             Variant::Original => 64,
             Variant::PreviewCopy => 96,
             Variant::Flow => 200,
+            Variant::Gif => 48,
         }
     }
 
@@ -54,6 +66,7 @@ impl Variant {
         static ORIGINAL: OnceLock<AlphaMap> = OnceLock::new();
         static PREVIEW: OnceLock<AlphaMap> = OnceLock::new();
         static FLOW: OnceLock<AlphaMap> = OnceLock::new();
+        static GIF: OnceLock<AlphaMap> = OnceLock::new();
         match self {
             Variant::Original => ORIGINAL.get_or_init(|| {
                 AlphaMap::from_png(include_bytes!("../../assets/gemini_alpha_96.png"))
@@ -63,6 +76,9 @@ impl Variant {
             }),
             Variant::Flow => FLOW.get_or_init(|| {
                 AlphaMap::from_png(include_bytes!("../../assets/flow_alpha_112.png"))
+            }),
+            Variant::Gif => GIF.get_or_init(|| {
+                AlphaMap::from_png(include_bytes!("../../assets/gemini_alpha_24_gif.png"))
             }),
         }
     }
@@ -242,7 +258,7 @@ pub fn detect(img: &RgbaImage) -> Option<Detection> {
         let map = v.alpha();
         let n = map.size as i64;
         let (ex, ey) = (w - v.margin() - n, h - v.margin() - n);
-        consider(&mut best, img, v, map, ex, ey, SEARCH_RADIUS);
+        consider(&mut best, img, v, map, ex, ey, SEARCH_RADIUS, 1.0);
     }
     if let Some(d) = best.as_mut() {
         refine_gain(img, d, 0.8, 1.2);
@@ -250,7 +266,7 @@ pub fn detect(img: &RgbaImage) -> Option<Detection> {
     if best.is_none_or(|b| b.score < DEFAULT_THRESHOLD)
         && let Some(mut d) = scaled_search(img)
     {
-        refine_gain(img, &mut d, 1.0 - SCALED_GAIN, 1.0 + SCALED_GAIN);
+        refine_gain(img, &mut d, SCALED_GAINS.0, SCALED_GAINS.1);
         // Many more boxes were tried, so ask for a cleaner fit.
         if d.score < SCALED_MIN_SCORE {
             d.score = d.score.min(0.0);
@@ -263,6 +279,7 @@ pub fn detect(img: &RgbaImage) -> Option<Detection> {
 }
 
 /// Score every position within `radius` of (`ex`, `ey`) and keep the best.
+#[allow(clippy::too_many_arguments)]
 fn consider(
     best: &mut Option<Detection>,
     img: &RgbaImage,
@@ -271,6 +288,7 @@ fn consider(
     ex: i64,
     ey: i64,
     radius: i64,
+    gain: f32,
 ) {
     let (w, h) = (img.width() as i64, img.height() as i64);
     let n = map.size as i64;
@@ -280,14 +298,14 @@ fn consider(
             if x0 < 0 || y0 < 0 || x0 + n > w || y0 + n > h {
                 continue;
             }
-            let s = score_at(img, map, x0, y0, 1.0);
+            let (g, s) = (gain, score_at(img, map, x0, y0, gain));
             if best.is_none_or(|b| s > b.score) {
                 *best = Some(Detection {
                     variant: v,
                     x: x0 as u32,
                     y: y0 as u32,
                     size: n as u32,
-                    gain: 1.0,
+                    gain: g,
                     score: s,
                 });
             }
@@ -313,8 +331,8 @@ fn refine_gain(img: &RgbaImage, d: &mut Detection, lo: f32, hi: f32) {
 const SCALED_MIN: usize = 40;
 const SCALED_MAX: usize = 200;
 const SCALED_STEP: usize = 4;
-/// Strength range (around the stored alpha) allowed at other sizes.
-const SCALED_GAIN: f32 = 0.25;
+/// Strength range (times the stored alpha) allowed at other sizes.
+const SCALED_GAINS: (f32, f32) = (0.75, 1.25);
 /// Score a scaled match needs, a bit above [`DEFAULT_THRESHOLD`] because many
 /// more boxes are tried. A half-size Flow image measured 0.93.
 const SCALED_MIN_SCORE: f32 = 0.85;
@@ -368,7 +386,7 @@ fn scaled_search(img: &RgbaImage) -> Option<Detection> {
             let map = v.alpha().scaled(size);
             let shift = (size as i64 - n as i64) / 2;
             let (ex, ey) = ((w - m - n) as i64 - shift, (h - m - n) as i64 - shift);
-            consider(&mut best, img, v, &map, ex, ey, SCALED_STEP as i64);
+            consider(&mut best, img, v, &map, ex, ey, SCALED_STEP as i64, 1.0);
         }
     }
     best
@@ -433,24 +451,78 @@ pub fn remove(img: &mut RgbaImage, d: &Detection) {
     }
 }
 
+/// Most logos removed from one image. Regenerating an image in Gemini can
+/// stamp a second logo next to the first one.
+pub const MAX_LOGOS: usize = 3;
+
 /// Result of processing one image.
 pub struct Outcome {
     pub image: DynamicImage,
-    /// `Some` when a logo was found and removed.
+    /// `Some` when a logo was found and removed (the first one, if several).
     pub detection: Option<Detection>,
+    /// Every logo removed, in the order they were removed.
+    pub detections: Vec<Detection>,
     /// The best candidate, even when below threshold (for diagnostics).
     pub best: Option<Detection>,
 }
 
-/// Detect and, if found, remove the logo. The input is never modified.
+/// Find and remove logos one after another until none is left, modifying
+/// `img`. Returns the logos removed and the first best candidate.
+pub fn remove_all(img: &mut RgbaImage, threshold: f32) -> (Vec<Detection>, Option<Detection>) {
+    let mut found: Vec<Detection> = Vec::new();
+    let mut first_best = None;
+    for _ in 0..MAX_LOGOS {
+        let mut best = detect(img);
+        // A doubled logo is stamped close to the first one, off the usual spot.
+        for prev in &found {
+            if let Some(d) = detect_near(img, prev)
+                && best.is_none_or(|b| d.score > b.score)
+            {
+                best = Some(d);
+            }
+        }
+        if first_best.is_none() {
+            first_best = best;
+        }
+        let Some(d) = best.filter(|d| d.score >= threshold) else {
+            break;
+        };
+        // The same spot again means the removal left a trace, not a new logo.
+        if found
+            .iter()
+            .any(|f| f.x.abs_diff(d.x) <= 2 && f.y.abs_diff(d.y) <= 2)
+        {
+            break;
+        }
+        remove(img, &d);
+        found.push(d);
+    }
+    (found, first_best)
+}
+
+/// Look for another logo like `prev` anywhere within one logo size of it. A
+/// second stamp has the same strength, so only the position is searched.
+fn detect_near(img: &RgbaImage, prev: &Detection) -> Option<Detection> {
+    let map = map_at(prev.variant, prev.size);
+    let mut best = None;
+    consider(
+        &mut best,
+        img,
+        prev.variant,
+        &map,
+        prev.x as i64,
+        prev.y as i64,
+        prev.size as i64,
+        prev.gain,
+    );
+    best
+}
+
+/// Detect and, if found, remove the logo(s). The input is never modified.
 pub fn process(input: &DynamicImage, threshold: f32) -> Outcome {
     let had_alpha = input.color().has_alpha();
     let mut rgba = input.to_rgba8();
-    let best = detect(&rgba);
-    let detection = best.filter(|d| d.score >= threshold);
-    if let Some(d) = &detection {
-        remove(&mut rgba, d);
-    }
+    let (detections, best) = remove_all(&mut rgba, threshold);
     let image = if had_alpha {
         DynamicImage::ImageRgba8(rgba)
     } else {
@@ -458,9 +530,21 @@ pub fn process(input: &DynamicImage, threshold: f32) -> Outcome {
     };
     Outcome {
         image,
-        detection,
+        detection: detections.first().copied(),
+        detections,
         best,
     }
+}
+
+/// Logo opacity for each pixel of a detection's box, `size * size` values.
+pub fn alpha_box(d: &Detection) -> Vec<f32> {
+    let map = map_at(d.variant, d.size);
+    map.a.iter().map(|a| (a * d.gain).min(MAX_ALPHA)).collect()
+}
+
+/// Undo one logo layer on a single color value with opacity `a`.
+pub fn unblend(v: f32, a: f32) -> f32 {
+    (v - a * LOGO_VALUE) / (1.0 - a)
 }
 
 /// Grayscale alpha map of a variant, for previews or debugging.
