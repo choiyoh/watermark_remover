@@ -9,7 +9,7 @@ A desktop app for Windows and macOS that removes the visible Gemini sparkle logo
 ## Features
 
 - **Batch processing**: drag in many images or whole folders at once (PNG, JPEG, WebP).
-- **Automatic detection**: tells the original download (96 px logo) apart from a copy taken from the preview (48 px logo) and handles both. Images without the logo are left alone.
+- **Automatic detection**: tells the original download (96 px logo) apart from a copy taken from the preview (48 px logo) and handles both. Nano Banana images saved from Google Flow (a differently shaped logo further from the corner) work too, and resized images are found by searching other logo sizes. Images without the logo are left alone.
 - **Clean removal**: the logo is a semi-transparent white overlay, so the app calculates the original pixels back instead of painting over them. The result is almost identical to the image before the logo was added.
 - **Before/after check**: compare with a slider, or zoom into the logo area.
 - **Safe saving**: saves `name_clean.ext` next to the original or into a folder you choose. Originals are never changed or overwritten.
@@ -55,6 +55,9 @@ Gemini blends a white logo into the bottom-right corner: `result = α × 255 + (
 | --- | --- | --- | --- |
 | Original download | 96 × 96 px | 64 px | about 50% |
 | Copy from preview | 48 × 48 px | 96 px | about 30% |
+| Google Flow (Nano Banana, 2720 × 1530) | 112 × 112 px box, fatter star | 200 px | about 33% |
+
+If none of these fit (for example a resized image), the app also searches logo sizes from 40 to 200 px with equal right and bottom margins.
 
 Details are in [docs/m0-watermark-analysis.md](docs/m0-watermark-analysis.md).
 
