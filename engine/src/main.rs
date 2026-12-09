@@ -4,7 +4,8 @@
 //! Writes `<name>_clean.<ext>` next to each input (or into OUT_DIR).
 
 use anyhow::{Context, Result, bail};
-use gwr_engine::{DEFAULT_THRESHOLD, process};
+use gwr_engine::animation::process_gif;
+use gwr_engine::{DEFAULT_THRESHOLD, Detection, process};
 use image::ImageFormat;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
@@ -21,35 +22,68 @@ fn output_path(src: &Path, out_dir: Option<&Path>) -> PathBuf {
     dir.join(format!("{stem}_clean.{ext}"))
 }
 
+fn describe(ds: &[Detection]) -> String {
+    ds.iter()
+        .map(|d| {
+            format!(
+                "{} {}px at {},{} gain {:.2} score {:.2}",
+                d.variant.name(),
+                d.size,
+                d.x,
+                d.y,
+                d.gain,
+                d.score
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 fn run_one(src: &Path, out_dir: Option<&Path>, threshold: f32) -> Result<String> {
-    let img = image::open(src).with_context(|| format!("reading {}", src.display()))?;
-    let out = process(&img, threshold);
-    let Some(d) = out.detection else {
-        let s = out.best.map(|b| b.score).unwrap_or(0.0);
-        return Ok(format!(
-            "{}: no watermark (best score {s:.2})",
-            src.display()
-        ));
-    };
     let dst = output_path(src, out_dir);
-    match ImageFormat::from_path(&dst) {
-        Ok(ImageFormat::Jpeg) => {
-            let mut f = std::fs::File::create(&dst)?;
-            let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 95);
-            out.image.to_rgb8().write_with_encoder(enc)?;
+    let is_gif = src
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+    let found = if is_gif {
+        let bytes = std::fs::read(src).with_context(|| format!("reading {}", src.display()))?;
+        let out = process_gif(&bytes, threshold)?;
+        match out.data {
+            Some(data) => {
+                std::fs::write(&dst, data)?;
+                Ok(out.detections)
+            }
+            None => Err(out.best),
         }
-        _ => out.image.save(&dst)?,
-    }
-    Ok(format!(
-        "{} -> {}  [{} at {},{} gain {:.2} score {:.2}]",
-        src.display(),
-        dst.display(),
-        d.variant.name(),
-        d.x,
-        d.y,
-        d.gain,
-        d.score
-    ))
+    } else {
+        let img = image::open(src).with_context(|| format!("reading {}", src.display()))?;
+        let out = process(&img, threshold);
+        if out.detections.is_empty() {
+            Err(out.best)
+        } else {
+            match ImageFormat::from_path(&dst) {
+                Ok(ImageFormat::Jpeg) => {
+                    let mut f = std::fs::File::create(&dst)?;
+                    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 95);
+                    out.image.to_rgb8().write_with_encoder(enc)?;
+                }
+                _ => out.image.save(&dst)?,
+            }
+            Ok(out.detections)
+        }
+    };
+    Ok(match found {
+        Ok(ds) => format!(
+            "{} -> {}  [{}]",
+            src.display(),
+            dst.display(),
+            describe(&ds)
+        ),
+        Err(best) => format!(
+            "{}: no watermark (best score {:.2})",
+            src.display(),
+            best.map(|b| b.score).unwrap_or(0.0)
+        ),
+    })
 }
 
 fn main() -> Result<()> {

@@ -118,7 +118,7 @@ export default function App() {
   const pickFiles = async () => {
     const r = await open({
       multiple: true,
-      filters: [{ name: t.imagesFilter, extensions: ["png", "jpg", "jpeg", "webp"] }],
+      filters: [{ name: t.imagesFilter, extensions: ["png", "jpg", "jpeg", "webp", "gif"] }],
     });
     if (r) addPaths(Array.isArray(r) ? r : [r]);
   };
