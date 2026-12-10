@@ -252,6 +252,11 @@ fn score_at(img: &RgbaImage, map: &AlphaMap, x0: i64, y0: i64, gain: f32) -> f32
 /// shapes are searched at other sizes and margins, which covers resized images
 /// and resolutions not measured yet.
 pub fn detect(img: &RgbaImage) -> Option<Detection> {
+    detect_with(img, true)
+}
+
+/// [`detect`], optionally without the slower search at other sizes.
+fn detect_with(img: &RgbaImage, scaled: bool) -> Option<Detection> {
     let (w, h) = (img.width() as i64, img.height() as i64);
     let mut best: Option<Detection> = None;
     for v in Variant::ALL {
@@ -263,7 +268,8 @@ pub fn detect(img: &RgbaImage) -> Option<Detection> {
     if let Some(d) = best.as_mut() {
         refine_gain(img, d, 0.8, 1.2);
     }
-    if best.is_none_or(|b| b.score < DEFAULT_THRESHOLD)
+    if scaled
+        && best.is_none_or(|b| b.score < DEFAULT_THRESHOLD)
         && let Some(mut d) = scaled_search(img)
     {
         refine_gain(img, &mut d, SCALED_GAINS.0, SCALED_GAINS.1);
@@ -451,9 +457,9 @@ pub fn remove(img: &mut RgbaImage, d: &Detection) {
     }
 }
 
-/// Most logos removed from one image. Regenerating an image in Gemini can
-/// stamp a second logo next to the first one.
-pub const MAX_LOGOS: usize = 3;
+/// Most logos removed from one image. Regenerating or editing an image in
+/// Gemini again and again stamps more logos, often only a few pixels apart.
+pub const MAX_LOGOS: usize = 6;
 
 /// Result of processing one image.
 pub struct Outcome {
@@ -466,13 +472,27 @@ pub struct Outcome {
     pub best: Option<Detection>,
 }
 
+/// A detection this weak is still worth checking for stacked logos: two logos
+/// on top of each other fit a single logo badly.
+const STACK_HINT: f32 = 0.3;
+/// How far (px) from the anchor stacked layers are looked for.
+const PEEL_REACH: i64 = 16;
+/// Part of a full layer's outline a match must explain to count as a layer.
+const PEEL_MIN: f32 = 0.75;
+/// Cosine between layer outline and image gradients a match needs.
+const PEEL_MIN_COS: f32 = 0.5;
+/// A single logo fit this well needs no stack check.
+const CLEAN_FIT: f32 = 0.95;
+
 /// Find and remove logos one after another until none is left, modifying
 /// `img`. Returns the logos removed and the first best candidate.
 pub fn remove_all(img: &mut RgbaImage, threshold: f32) -> (Vec<Detection>, Option<Detection>) {
+    let original = img.clone();
     let mut found: Vec<Detection> = Vec::new();
     let mut first_best = None;
     for _ in 0..MAX_LOGOS {
-        let mut best = detect(img);
+        // Later logos sit at a known spot or next to an earlier one.
+        let mut best = detect_with(img, found.is_empty());
         // A doubled logo is stamped close to the first one, off the usual spot.
         for prev in &found {
             if let Some(d) = detect_near(img, prev)
@@ -497,25 +517,186 @@ pub fn remove_all(img: &mut RgbaImage, threshold: f32) -> (Vec<Detection>, Optio
         remove(img, &d);
         found.push(d);
     }
+
+    // Logos stacked on (almost) the same spot: a single-logo fit removes one
+    // of them at a wrong strength and leaves a sharp ring. Peel them layer by
+    // layer instead, starting again from the original pixels.
+    let needs_check = found.is_empty() || found.iter().any(|d| d.score < CLEAN_FIT);
+    if needs_check {
+        // Where to look: the logo found, the best weak candidate, and (when
+        // nothing was found) every known placement.
+        let mut anchors: Vec<Detection> = found.first().copied().into_iter().collect();
+        anchors.extend(first_best.filter(|b| b.score >= STACK_HINT));
+        if found.is_empty() {
+            let (w, h) = (original.width() as i64, original.height() as i64);
+            for v in Variant::ALL {
+                let n = v.alpha().size as i64;
+                let (x, y) = (w - v.margin() - n, h - v.margin() - n);
+                if x >= 0 && y >= 0 {
+                    anchors.push(Detection {
+                        variant: v,
+                        x: x as u32,
+                        y: y as u32,
+                        size: n as u32,
+                        gain: 1.0,
+                        score: 0.0,
+                    });
+                }
+            }
+        }
+        let mut best_peel: Option<(f32, Vec<Detection>, RgbaImage)> = None;
+        for anchor in &anchors {
+            let layers = peel_layers(&original, anchor);
+            if layers.is_empty() || layers.len() < found.len() {
+                continue;
+            }
+            let mut peeled = original.clone();
+            for d in &layers {
+                remove(&mut peeled, d);
+            }
+            // Keep the peeled result only if no logo is left at the spot.
+            let left = detect_near(&peeled, &layers[0]).map_or(0.0, |d| d.score);
+            if left >= threshold {
+                continue;
+            }
+            let total: f32 = layers.iter().map(|d| d.score).sum();
+            if best_peel.as_ref().is_none_or(|b| total > b.0) {
+                best_peel = Some((total, layers, peeled));
+            }
+        }
+        if let Some((_, layers, peeled)) = best_peel {
+            *img = peeled;
+            found = layers;
+        }
+    }
     (found, first_best)
 }
 
-/// Look for another logo like `prev` anywhere within one logo size of it. A
-/// second stamp has the same strength, so only the position is searched.
-fn detect_near(img: &RgbaImage, prev: &Detection) -> Option<Detection> {
-    let map = map_at(prev.variant, prev.size);
-    let mut best = None;
-    consider(
-        &mut best,
-        img,
-        prev.variant,
-        &map,
-        prev.x as i64,
-        prev.y as i64,
-        prev.size as i64,
-        prev.gain,
-    );
-    best
+/// Matching pursuit for logos of one kind stacked around `anchor`.
+///
+/// Every layer multiplies `255 - pixel` by `1 - alpha`, so in the log domain
+/// `ln(255 - pixel)` the layers simply add up. The search correlates the
+/// gradients of that log image with the gradients of `ln(1 - alpha)`, takes
+/// the best offset, subtracts that layer and repeats while the best match
+/// still explains most of a full layer.
+fn peel_layers(img: &RgbaImage, anchor: &Detection) -> Vec<Detection> {
+    let n = anchor.size as i64;
+    // Stacked logos drift by a few pixels; farther ones are found one by one.
+    let reach = (n / 2 + 4).min(PEEL_REACH);
+    let (w, h) = (img.width() as i64, img.height() as i64);
+    let rx0 = (anchor.x as i64 - reach).max(0);
+    let ry0 = (anchor.y as i64 - reach).max(0);
+    let rx1 = (anchor.x as i64 + n + reach).min(w);
+    let ry1 = (anchor.y as i64 + n + reach).min(h);
+    let (rw, rh) = ((rx1 - rx0) as usize, (ry1 - ry0) as usize);
+    if rw < n as usize + 1 || rh < n as usize + 1 {
+        return Vec::new();
+    }
+    let gain = if anchor.score >= CLEAN_FIT {
+        anchor.gain
+    } else {
+        1.0
+    };
+    let map = map_at(anchor.variant, anchor.size);
+    let nu = n as usize;
+    let t: Vec<f32> = map
+        .a
+        .iter()
+        .map(|a| (1.0 - (a * gain).min(MAX_ALPHA)).ln())
+        .collect();
+    // Template gradients (forward differences) and their energy.
+    let mut tx = vec![0.0f32; nu * nu];
+    let mut ty = vec![0.0f32; nu * nu];
+    let mut energy = 0.0f32;
+    for y in 0..nu {
+        for x in 0..nu {
+            let i = y * nu + x;
+            if x + 1 < nu {
+                tx[i] = t[i + 1] - t[i];
+            }
+            if y + 1 < nu {
+                ty[i] = t[i + nu] - t[i];
+            }
+            energy += tx[i] * tx[i] + ty[i] * ty[i];
+        }
+    }
+    if energy <= 0.0 {
+        return Vec::new();
+    }
+    // Log-image gradients over the region.
+    let lg: Vec<f32> = (0..rh)
+        .flat_map(|y| (0..rw).map(move |x| (y, x)))
+        .map(|(y, x)| {
+            let p = img.get_pixel((rx0 as usize + x) as u32, (ry0 as usize + y) as u32);
+            (LOGO_VALUE + 0.5 - luma(p)).max(0.5).ln()
+        })
+        .collect();
+    let mut gx = vec![0.0f32; rw * rh];
+    let mut gy = vec![0.0f32; rw * rh];
+    for y in 0..rh {
+        for x in 0..rw {
+            let i = y * rw + x;
+            if x + 1 < rw {
+                gx[i] = lg[i + 1] - lg[i];
+            }
+            if y + 1 < rh {
+                gy[i] = lg[i + rw] - lg[i];
+            }
+        }
+    }
+    // Only outline pixels carry template gradient.
+    let pts: Vec<(usize, usize, f32, f32)> = (0..nu * nu)
+        .filter(|&i| tx[i] != 0.0 || ty[i] != 0.0)
+        .map(|i| (i / nu, i % nu, tx[i], ty[i]))
+        .collect();
+    let mut layers = Vec::new();
+    for _ in 0..MAX_LOGOS {
+        let mut best = (f32::MIN, 0usize, 0usize);
+        for oy in 0..=rh - nu {
+            for ox in 0..=rw - nu {
+                let mut c = 0.0f32;
+                for &(y, x, ax, ay) in &pts {
+                    let j = (oy + y) * rw + ox + x;
+                    c += ax * gx[j] + ay * gy[j];
+                }
+                if c > best.0 {
+                    best = (c, ox, oy);
+                }
+            }
+        }
+        let (c, ox, oy) = best;
+        // The outline must also dominate the gradients under it, or this is
+        // texture that happens to line up (real layers measured >= 0.72,
+        // texture <= 0.28).
+        let under: f32 = pts
+            .iter()
+            .map(|&(y, x, _, _)| {
+                let j = (oy + y) * rw + ox + x;
+                gx[j] * gx[j] + gy[j] * gy[j]
+            })
+            .sum();
+        let cos = c / (energy.sqrt() * under.sqrt()).max(1e-9);
+        if c < PEEL_MIN * energy || cos < PEEL_MIN_COS {
+            break;
+        }
+        for y in 0..nu {
+            let row = (oy + y) * rw + ox;
+            for x in 0..nu {
+                let i = y * nu + x;
+                gx[row + x] -= tx[i];
+                gy[row + x] -= ty[i];
+            }
+        }
+        layers.push(Detection {
+            variant: anchor.variant,
+            x: (rx0 as usize + ox) as u32,
+            y: (ry0 as usize + oy) as u32,
+            size: anchor.size,
+            gain,
+            score: c / energy,
+        });
+    }
+    layers
 }
 
 /// Detect and, if found, remove the logo(s). The input is never modified.
@@ -534,6 +715,33 @@ pub fn process(input: &DynamicImage, threshold: f32) -> Outcome {
         detections,
         best,
     }
+}
+
+/// Look for another logo like `prev` anywhere within one logo size of it. A
+/// second stamp has the same strength, so only the position is searched.
+fn detect_near(img: &RgbaImage, prev: &Detection) -> Option<Detection> {
+    let map = map_at(prev.variant, prev.size);
+    let (w, h) = (img.width() as i64, img.height() as i64);
+    let n = prev.size as i64;
+    // Every other pixel first, then the full grid around the best spot.
+    let mut coarse: Option<(f32, i64, i64)> = None;
+    let r = n;
+    for dy in (-r..=r).step_by(2) {
+        for dx in (-r..=r).step_by(2) {
+            let (x0, y0) = (prev.x as i64 + dx, prev.y as i64 + dy);
+            if x0 < 0 || y0 < 0 || x0 + n > w || y0 + n > h {
+                continue;
+            }
+            let s = score_at(img, &map, x0, y0, prev.gain);
+            if coarse.is_none_or(|c| s > c.0) {
+                coarse = Some((s, x0, y0));
+            }
+        }
+    }
+    let (_, cx, cy) = coarse?;
+    let mut best = None;
+    consider(&mut best, img, prev.variant, &map, cx, cy, 1, prev.gain);
+    best
 }
 
 /// Logo opacity for each pixel of a detection's box, `size * size` values.
