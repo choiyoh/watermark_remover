@@ -9,7 +9,7 @@ A desktop app for Windows and macOS that removes the visible Gemini sparkle logo
 ## Features
 
 - **Batch processing**: drag in many images or whole folders at once (PNG, JPEG, WebP, GIF). Animated GIFs keep all frames, timing and colors; only the logo pixels change.
-- **Automatic detection**: tells the original download (96 px logo) apart from a copy taken from the preview (48 px logo) and handles both. Nano Banana images saved from Google Flow (a differently shaped logo further from the corner) work too, and resized images are found by searching other logo sizes. A logo stamped twice (it happens after regenerating in Gemini) is removed in both places. Images without the logo are left alone.
+- **Automatic detection**: tells the original download (96 px logo) apart from a copy taken from the preview (48 px logo) and handles both. Nano Banana images saved from Google Flow (a differently shaped logo further from the corner) work too, and resized images are found by searching other logo sizes. Logos stamped more than once (it happens after regenerating or editing in Gemini again and again), even right on top of each other, are peeled off layer by layer. Images without the logo are left alone.
 - **Clean removal**: the logo is a semi-transparent white overlay, so the app calculates the original pixels back instead of painting over them. The result is almost identical to the image before the logo was added.
 - **Before/after check**: compare with a slider, or zoom into the logo area.
 - **Safe saving**: saves `name_clean.ext` next to the original or into a folder you choose. Originals are never changed or overwritten.

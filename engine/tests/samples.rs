@@ -172,3 +172,58 @@ fn gif_without_logo_is_left_alone() {
     let out = process_gif(&buf, DEFAULT_THRESHOLD).unwrap();
     assert!(out.detections.is_empty() && out.data.is_none());
 }
+
+/// Logos stacked by editing an image again and again, a few pixels apart.
+#[test]
+fn removes_stacked_logos() {
+    // Clean background: sample1 with its logo removed. Logo alpha: the logo
+    // on black (pixel / 255).
+    let base = process(&fixture("sample1"), DEFAULT_THRESHOLD)
+        .image
+        .to_rgb8();
+    let logo = fixture("black_original").to_rgb8();
+    let alpha = |x: u32, y: u32| logo.get_pixel(x, y).0[1] as f32 / 255.0;
+    let cases: [&[(i32, i32)]; 4] = [
+        &[(0, 0), (0, 0)],
+        &[(0, 0), (2, 1)],
+        &[(0, 0), (1, 0), (0, 1)],
+        &[(0, 0), (3, 2), (-1, 2), (1, 1)],
+    ];
+    for offsets in cases {
+        let mut img = base.clone();
+        for &(ox, oy) in offsets {
+            for y in 160..256u32 {
+                for x in 160..256u32 {
+                    let a = alpha(x, y);
+                    let (tx, ty) = ((x as i32 + ox) as u32, (y as i32 + oy) as u32);
+                    let p = img.get_pixel_mut(tx, ty);
+                    for c in 0..3 {
+                        p.0[c] = (a * 255.0 + (1.0 - a) * p.0[c] as f32).round() as u8;
+                    }
+                }
+            }
+        }
+        let out = process(&DynamicImage::ImageRgb8(img), DEFAULT_THRESHOLD);
+        assert_eq!(
+            out.detections.len(),
+            offsets.len(),
+            "{offsets:?}: {:?}",
+            out.detections
+        );
+        let clean = out.image.to_rgb8();
+        let mut diff = 0.0;
+        for y in 150..266u32 {
+            for x in 150..266u32 {
+                for c in 0..3 {
+                    diff += (clean.get_pixel(x, y).0[c] as f32 - base.get_pixel(x, y).0[c] as f32)
+                        .abs();
+                }
+            }
+        }
+        let mean = diff / (116.0 * 116.0 * 3.0);
+        // Each layer quantizes to 8 bits again, and unblending four layers
+        // (combined opacity 94%) magnifies that rounding.
+        let limit = if offsets.len() >= 4 { 3.5 } else { 2.0 };
+        assert!(mean < limit, "{offsets:?}: mean difference {mean:.2}");
+    }
+}
