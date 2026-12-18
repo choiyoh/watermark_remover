@@ -9,7 +9,7 @@
 //! logo area is unblended and its outline repaired, and a second ffmpeg encodes
 //! H.264 and copies the audio from the original file.
 
-use crate::{Detection, alpha_box, remove_all};
+use crate::{Detection, Variant, alpha_box, fit_strength, remove_all};
 use anyhow::{Context, Result, bail};
 use image::{Rgba, RgbaImage};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -239,9 +239,133 @@ pub struct VideoAnalysis {
     pub detections: Vec<Detection>,
     /// The best candidate, even when below threshold.
     pub best: Option<Detection>,
+    /// Opacity of each fixed logo, measured from the video where possible.
+    layers: Vec<Layer>,
+    /// Logos that come and go or drift (a watermark that was already in the
+    /// image the video was made from). Found again in every frame.
+    pub tracks: Vec<Track>,
     /// A frame from the middle of the video, before and after cleaning.
     pub frame_before: RgbaImage,
     pub frame_after: RgbaImage,
+}
+
+impl VideoAnalysis {
+    /// Whether there is anything to remove.
+    pub fn found(&self) -> bool {
+        !self.detections.is_empty() || !self.tracks.is_empty()
+    }
+
+    /// The main logo for display: the fixed one, else a tracked one.
+    pub fn main(&self) -> Option<Detection> {
+        self.detections.first().copied().or_else(|| {
+            self.tracks.first().map(|t| Detection {
+                variant: Variant::Original,
+                x: t.x as u32,
+                y: t.y as u32,
+                size: t.size,
+                gain: 1.0,
+                score: t.score,
+            })
+        })
+    }
+}
+
+/// A logo's opacity over a square box.
+#[derive(Clone)]
+struct Layer {
+    x: usize,
+    y: usize,
+    n: usize,
+    a: Vec<f32>,
+}
+
+impl Layer {
+    fn from_detection(d: &Detection) -> Self {
+        Layer {
+            x: d.x as usize,
+            y: d.y as usize,
+            n: d.size as usize,
+            a: alpha_box(d),
+        }
+    }
+
+    /// The logo of `d` blurred with a Gaussian of `sigma` px, as resampling
+    /// and compression leave it in a video. The box grows by 3 px each way.
+    fn soft(d: &Detection, sigma: f32) -> Self {
+        if sigma <= 0.0 || d.x < SOFT_PAD as u32 || d.y < SOFT_PAD as u32 {
+            return Self::from_detection(d);
+        }
+        let (a, n) = soft_alpha(d, sigma);
+        Layer {
+            x: d.x as usize - SOFT_PAD,
+            y: d.y as usize - SOFT_PAD,
+            n,
+            a,
+        }
+    }
+}
+
+const SOFT_PAD: usize = 3;
+
+/// `d`'s alpha box padded by [`SOFT_PAD`] and blurred; returns (values, side).
+fn soft_alpha(d: &Detection, sigma: f32) -> (Vec<f32>, usize) {
+    let size = d.size as usize;
+    let n = size + 2 * SOFT_PAD;
+    let t = alpha_box(d);
+    let mut a = vec![0.0f32; n * n];
+    for y in 0..size {
+        for x in 0..size {
+            a[(y + SOFT_PAD) * n + x + SOFT_PAD] = t[y * size + x];
+        }
+    }
+    if sigma <= 0.0 {
+        return (a, n);
+    }
+    let r = (sigma * 3.0).ceil() as i64;
+    let k: Vec<f32> = (-r..=r)
+        .map(|i| (-(i * i) as f32 / (2.0 * sigma * sigma)).exp())
+        .collect();
+    let ks: f32 = k.iter().sum();
+    let blur = |src: &[f32], horizontal: bool| -> Vec<f32> {
+        let mut out = vec![0.0f32; n * n];
+        for y in 0..n {
+            for x in 0..n {
+                let mut acc = 0.0;
+                for (j, kv) in k.iter().enumerate() {
+                    let o = j as i64 - r;
+                    let (sx, sy) = if horizontal {
+                        (x as i64 + o, y as i64)
+                    } else {
+                        (x as i64, y as i64 + o)
+                    };
+                    if sx >= 0 && sy >= 0 && (sx as usize) < n && (sy as usize) < n {
+                        acc += kv * src[sy as usize * n + sx as usize];
+                    }
+                }
+                out[y * n + x] = acc / ks;
+            }
+        }
+        out
+    };
+    let a = blur(&blur(&a, true), false);
+    (a, n)
+}
+
+/// Edge blur used when it cannot be measured (both videos seen: 0.5–0.6).
+const DEFAULT_SIGMA: f32 = 0.5;
+
+/// Blur widths tried when matching the logo's edge.
+const SIGMAS: [f32; 10] = [0.0, 0.25, 0.4, 0.5, 0.6, 0.75, 1.0, 1.25, 1.5, 2.0];
+
+/// A logo that is looked for again in every frame.
+#[derive(Debug, Clone, Copy)]
+pub struct Track {
+    /// Typical top-left corner and box size.
+    pub x: i64,
+    pub y: i64,
+    pub size: u32,
+    /// How well the outline matched where it was found (cosine, 0..1).
+    pub score: f32,
 }
 
 /// Find the logo in a video by averaging frames sampled across it.
@@ -302,28 +426,38 @@ pub fn analyze_video(ff: &Path, src: &Path, threshold: f32) -> Result<VideoAnaly
         Rgba([g, g, g, 255])
     });
     let (mut detections, best) = remove_all(&mut avg, threshold);
+    let to_full = |v: u8| (v as f32 - lo) * 255.0 / (hi - lo);
     if let [d] = detections.as_mut_slice() {
-        let to_full = |v: u8| (v as f32 - lo) * 255.0 / (hi - lo);
         fit_gain(d, &quarters, w - qx, qx, qy, to_full);
     }
+    // Resampling and compression soften the logo's edge in a video; match it.
+    let layers: Vec<Layer> = detections
+        .iter()
+        .map(|d| {
+            let sigma = edge_softness(&quarters, w - qx, qx, qy, d, &to_full);
+            Layer::soft(d, sigma.unwrap_or(DEFAULT_SIGMA))
+        })
+        .collect();
+    let tracks = find_tracks(&quarters, w - qx, qx, qy, &layers, &to_full);
     let sample = sample.unwrap_or_default();
     let frame_before = yuv_to_rgba(&sample, w, h, full_range, info.bt709);
-    let frame_after = if detections.is_empty() {
-        frame_before.clone()
-    } else {
-        let mut f = sample.clone();
-        Cleaner::new(&detections, w, h, full_range).clean(&mut f);
-        yuv_to_rgba(&f, w, h, full_range, info.bt709)
-    };
-    Ok(VideoAnalysis {
+    let mut analysis = VideoAnalysis {
         width: w as u32,
         height: h as u32,
         info,
         detections,
         best,
+        layers,
+        tracks,
+        frame_after: frame_before.clone(),
         frame_before,
-        frame_after,
-    })
+    };
+    if analysis.found() {
+        let mut f = sample;
+        Cleaner::new(&analysis, w, h, full_range).clean(&mut f);
+        analysis.frame_after = yuv_to_rgba(&f, w, h, full_range, analysis.info.bt709);
+    }
+    Ok(analysis)
 }
 
 /// Refit a detection's strength from the sampled frames.
@@ -332,7 +466,7 @@ pub fn analyze_video(ff: &Path, src: &Path, threshold: f32) -> Result<VideoAnaly
 /// compressed, resampled video is softer than the alpha map and pulls the
 /// strength down. Here the solid middle of the logo is compared with the ring
 /// just outside it, frame by frame: on flat backgrounds
-/// `core = ring + a * (255 - ring)`, so `a` follows by least squares.
+/// `core = ring + a * (255 - ring)`; the median over frames is used.
 fn fit_gain(
     d: &mut Detection,
     quarters: &[Vec<u8>],
@@ -389,31 +523,43 @@ fn fit_gain(
     if core.len() < 16 || ring.len() < 16 {
         return;
     }
-    let (mut num, mut den, mut used) = (0.0f64, 0.0f64, 0);
+    // Per-frame estimates (core - ring) / (255 - ring); their median is
+    // robust to frames where something moves through the logo.
+    let mut flat = Vec::new();
+    let mut any = Vec::new();
     for q in quarters {
         let mean = |idx: &[usize]| {
             idx.iter().map(|&i| to_full(q[i]) as f64).sum::<f64>() / idx.len() as f64
         };
         let (c, r) = (mean(&core), mean(&ring));
-        let var = ring
+        let sd = (ring
             .iter()
             .map(|&i| (to_full(q[i]) as f64 - r).powi(2))
             .sum::<f64>()
-            / ring.len() as f64;
+            / ring.len() as f64)
+            .sqrt();
         let room = 255.0 - r;
-        // Only flat backgrounds with room to brighten tell the strength.
-        if var.sqrt() > 6.0 || room < 30.0 {
+        // Near-white backgrounds hide the logo.
+        if room < 30.0 {
             continue;
         }
-        num += (c - r) * room;
-        den += room * room;
-        used += 1;
+        let a = (c - r) / room;
+        any.push(a);
+        if sd <= 15.0 {
+            flat.push(a);
+        }
     }
-    if used < 5 || den <= 0.0 {
+    let pick = if flat.len() >= 5 { flat } else { any };
+    if pick.len() < 5 {
         return;
     }
-    let fitted = (num / den) as f32 / peak;
+    let fitted = median(pick) as f32 / peak;
     d.gain = fitted.clamp(0.6, 1.4);
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
 }
 
 /// Write a cleaned copy of `src` to `dst`. `progress` gets 0..=1.
@@ -424,14 +570,14 @@ pub fn clean_video(
     analysis: &VideoAnalysis,
     progress: &mut dyn FnMut(f32),
 ) -> Result<()> {
-    if analysis.detections.is_empty() {
+    if !analysis.found() {
         bail!("no watermark to remove");
     }
     let mut dec = decoder(ff, src, None)?;
     let dec_err = drain_stderr(&mut dec);
     let mut y4m = Y4m::open(dec.stdout.take().context("ffmpeg output")?)?;
     let (w, h) = (y4m.w, y4m.h);
-    let cleaner = Cleaner::new(&analysis.detections, w, h, y4m.full_range);
+    let cleaner = Cleaner::new(analysis, w, h, y4m.full_range);
 
     let mut enc = command(ff);
     enc.args(["-v", "error", "-y", "-f", "yuv4mpegpipe", "-i", "-", "-i"])
@@ -520,20 +666,12 @@ struct PlaneFix {
 
 impl PlaneFix {
     /// `scale` = 1 for luma, 2 for 4:2:0 chroma (`pw` x `ph` plane).
-    fn new(ds: &[Detection], scale: usize, pw: usize, ph: usize) -> Self {
+    fn new(ls: &[Layer], scale: usize, pw: usize, ph: usize) -> Self {
         let pad = 3;
-        let x0 = ds.iter().map(|d| d.x as usize).min().unwrap_or(0) / scale;
-        let y0 = ds.iter().map(|d| d.y as usize).min().unwrap_or(0) / scale;
-        let x1 = ds
-            .iter()
-            .map(|d| (d.x + d.size) as usize)
-            .max()
-            .unwrap_or(0);
-        let y1 = ds
-            .iter()
-            .map(|d| (d.y + d.size) as usize)
-            .max()
-            .unwrap_or(0);
+        let x0 = ls.iter().map(|l| l.x).min().unwrap_or(0) / scale;
+        let y0 = ls.iter().map(|l| l.y).min().unwrap_or(0) / scale;
+        let x1 = ls.iter().map(|l| l.x + l.n).max().unwrap_or(0);
+        let y1 = ls.iter().map(|l| l.y + l.n).max().unwrap_or(0);
         let x0 = x0.saturating_sub(pad);
         let y0 = y0.saturating_sub(pad);
         let x1 = (x1.div_ceil(scale) + pad).min(pw);
@@ -541,15 +679,14 @@ impl PlaneFix {
         let (w, h) = (x1 - x0, y1 - y0);
         let mut alpha = vec![Vec::new(); w * h];
         let mut total = vec![0.0f32; w * h];
-        for d in ds {
+        for l in ls {
             // This layer's opacity on the plane's grid (box average for chroma).
-            let a = alpha_box(d);
-            let n = d.size as usize;
+            let (a, n) = (&l.a, l.n);
             let mut layer = vec![0.0f32; w * h];
             let mut count = vec![0u8; w * h];
             for y in 0..n {
                 for x in 0..n {
-                    let (px, py) = ((d.x as usize + x) / scale, (d.y as usize + y) / scale);
+                    let (px, py) = ((l.x + x) / scale, (l.y + y) / scale);
                     if px < x0 || py < y0 || px >= x1 || py >= y1 {
                         continue;
                     }
@@ -595,10 +732,14 @@ impl PlaneFix {
                 if !core[y * w + x] {
                     continue;
                 }
-                for (dx, dy) in [(0i64, 0i64), (1, 0), (0, 1)] {
-                    let (qx, qy) = (x as i64 + dx, y as i64 + dy);
-                    if (qx as usize) < w && (qy as usize) < h {
-                        edge[qy as usize * w + qx as usize] = true;
+                // Forward differences: the pixel itself, the next ones and
+                // one more pixel around them.
+                for dy in -1i64..=2 {
+                    for dx in -1i64..=2 {
+                        let (qx, qy) = (x as i64 + dx, y as i64 + dy);
+                        if qx >= 0 && qy >= 0 && (qx as usize) < w && (qy as usize) < h {
+                            edge[qy as usize * w + qx as usize] = true;
+                        }
                     }
                 }
             }
@@ -634,30 +775,19 @@ impl PlaneFix {
                 v[i] = c.clamp(0.0, 255.0);
             }
         }
-        // Outline pixels: the median of their 3x3 neighborhood. The unblended
-        // outline keeps a thin ring from compression and resampling.
+        // Outline pixels: the unblended outline keeps a thin ring from
+        // compression and resampling, so the band is filled smoothly from
+        // the clean pixels on both sides (Laplace fill, Gauss-Seidel).
         let mut out = v.clone();
-        let r = 1i64;
-        let mut nb: Vec<f32> = Vec::with_capacity(25);
-        for y in 0..h {
-            for x in 0..w {
-                let i = y * w + x;
-                if !self.edge[i] {
-                    continue;
-                }
-                nb.clear();
-                for dy in -r..=r {
-                    for dx in -r..=r {
-                        let (qx, qy) = (x as i64 + dx, y as i64 + dy);
-                        if qx < 0 || qy < 0 || qx as usize >= w || qy as usize >= h {
-                            continue;
+        {
+            for _ in 0..40 {
+                for y in 1..h.saturating_sub(1) {
+                    for x in 1..w.saturating_sub(1) {
+                        let i = y * w + x;
+                        if self.edge[i] {
+                            out[i] = 0.25 * (out[i - 1] + out[i + 1] + out[i - w] + out[i + w]);
                         }
-                        nb.push(v[qy as usize * w + qx as usize]);
                     }
-                }
-                if !nb.is_empty() {
-                    nb.sort_by(f32::total_cmp);
-                    out[i] = nb[nb.len() / 2];
                 }
             }
         }
@@ -700,19 +830,26 @@ struct Cleaner {
     w: usize,
     h: usize,
     full_range: bool,
-    luma: PlaneFix,
-    chroma: PlaneFix,
+    /// Fixed logos: (luma, chroma) fixes, built once.
+    fixed: Option<(PlaneFix, PlaneFix)>,
+    tracks: Vec<Track>,
 }
 
 impl Cleaner {
-    fn new(ds: &[Detection], w: usize, h: usize, full_range: bool) -> Self {
-        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    fn new(a: &VideoAnalysis, w: usize, h: usize, full_range: bool) -> Self {
+        let fixed = (!a.layers.is_empty()).then(|| {
+            let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+            (
+                PlaneFix::new(&a.layers, 1, w, h),
+                PlaneFix::new(&a.layers, 2, cw, ch),
+            )
+        });
         Cleaner {
             w,
             h,
             full_range,
-            luma: PlaneFix::new(ds, 1, w, h),
-            chroma: PlaneFix::new(ds, 2, cw, ch),
+            fixed,
+            tracks: a.tracks.clone(),
         }
     }
 
@@ -720,12 +857,402 @@ impl Cleaner {
         let (w, h) = (self.w, self.h);
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
         let (lo, hi) = luma_range(self.full_range);
+        // Tracked logos are found on the frame as it comes in.
+        let moving: Vec<Layer> = self
+            .tracks
+            .iter()
+            .filter_map(|t| locate_track(&frame[..w * h], w, h, t, lo, hi))
+            .collect();
         let (y, rest) = frame.split_at_mut(w * h);
         let (u, v) = rest.split_at_mut(cw * ch);
-        self.luma.apply(y, w, lo, hi, false);
-        self.chroma.apply(u, cw, 128.0, 128.0, true);
-        self.chroma.apply(v, cw, 128.0, 128.0, true);
+        let mut fixes: Vec<(PlaneFix, PlaneFix)> = Vec::new();
+        for l in moving {
+            let ls = [l];
+            fixes.push((PlaneFix::new(&ls, 1, w, h), PlaneFix::new(&ls, 2, cw, ch)));
+        }
+        for (luma, chroma) in self.fixed.iter().chain(fixes.iter()) {
+            luma.apply(y, w, lo, hi, false);
+            chroma.apply(u, cw, 128.0, 128.0, true);
+            chroma.apply(v, cw, 128.0, 128.0, true);
+        }
     }
+}
+
+/// Outline points: (x, y, d alpha/dx, d alpha/dy).
+type Outline = Vec<(usize, usize, f32, f32)>;
+
+/// The Gemini logo's outline at `n` px: (x, y, d alpha/dx, d alpha/dy),
+/// normalized to unit length.
+fn outline_at(n: u32) -> Outline {
+    let a = alpha_box(&Detection {
+        variant: Variant::Original,
+        x: 0,
+        y: 0,
+        size: n,
+        gain: 1.0,
+        score: 0.0,
+    });
+    let n = n as usize;
+    let mut pts = Vec::new();
+    let mut norm = 0.0f32;
+    for y in 0..n - 1 {
+        for x in 0..n - 1 {
+            let i = y * n + x;
+            let (ax, ay) = (a[i + 1] - a[i], a[i + n] - a[i]);
+            if ax != 0.0 || ay != 0.0 {
+                pts.push((x, y, ax, ay));
+                norm += ax * ax + ay * ay;
+            }
+        }
+    }
+    let k = 1.0 / norm.sqrt().max(1e-6);
+    pts.into_iter()
+        .map(|(x, y, ax, ay)| (x, y, ax * k, ay * k))
+        .collect()
+}
+
+/// Forward-difference gradients of a `w` x `h` image.
+fn gradients(f: &[f32], w: usize, h: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut gx = vec![0.0f32; w * h];
+    let mut gy = vec![0.0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            if x + 1 < w {
+                gx[i] = f[i + 1] - f[i];
+            }
+            if y + 1 < h {
+                gy[i] = f[i + w] - f[i];
+            }
+        }
+    }
+    (gx, gy)
+}
+
+/// Cosine between the outline placed at (`ox`, `oy`) and the gradients
+/// under it: about 1 where a white logo sits, near 0 on texture.
+fn outline_cos(
+    gx: &[f32],
+    gy: &[f32],
+    w: usize,
+    pts: &[(usize, usize, f32, f32)],
+    ox: usize,
+    oy: usize,
+) -> f32 {
+    let (mut dot, mut power) = (0.0f32, 0.0f32);
+    for &(x, y, ax, ay) in pts {
+        let j = (oy + y) * w + ox + x;
+        dot += ax * gx[j] + ay * gy[j];
+        power += gx[j] * gx[j] + gy[j] * gy[j];
+    }
+    if power <= 0.0 {
+        0.0
+    } else {
+        dot / power.sqrt()
+    }
+}
+
+/// Outline match a sampled frame needs to count as showing a moving logo.
+const TRACK_FIND_COS: f32 = 0.6;
+/// Outline match and removal score a frame needs to have it removed.
+const TRACK_COS: f32 = 0.55;
+const TRACK_SCORE: f32 = 0.6;
+/// How far (px) a tracked logo may drift from its usual place.
+const TRACK_REACH: i64 = 14;
+
+/// Look for logos that are not at a fixed place: in images turned into
+/// videos, the image's own watermark is redrawn by the video model and comes
+/// and goes or drifts. Searched on every sampled frame (bottom-right quarter,
+/// with the fixed logos taken out) for the Gemini shape at 20 to 64 px with
+/// equal right and bottom margins; a place found on two or more frames
+/// becomes a track.
+fn find_tracks(
+    quarters: &[Vec<u8>],
+    qw: usize,
+    qx: usize,
+    qy: usize,
+    fixed: &[Layer],
+    to_full: &impl Fn(u8) -> f32,
+) -> Vec<Track> {
+    let Some(first) = quarters.first() else {
+        return Vec::new();
+    };
+    let qh = first.len() / qw.max(1);
+    let outlines: Vec<(u32, Outline)> = (20..=64).step_by(2).map(|n| (n, outline_at(n))).collect();
+    let overlaps_fixed = |x: usize, y: usize, n: usize| {
+        fixed
+            .iter()
+            .any(|l| x < l.x + l.n + 4 && l.x < x + n + 4 && y < l.y + l.n + 4 && l.y < y + n + 4)
+    };
+    let mut found: Vec<(f32, u32, usize, usize)> = Vec::new();
+    for q in quarters {
+        let mut f: Vec<f32> = q.iter().map(|&v| to_full(v)).collect();
+        // Take the fixed logos out first.
+        for l in fixed {
+            for y in 0..l.n {
+                for x in 0..l.n {
+                    let (fx, fy) = (l.x + x, l.y + y);
+                    if fx < qx || fy < qy || fx - qx >= qw || fy - qy >= qh {
+                        continue;
+                    }
+                    let a = l.a[y * l.n + x];
+                    let i = (fy - qy) * qw + fx - qx;
+                    f[i] = (f[i] - a * 255.0) / (1.0 - a);
+                }
+            }
+        }
+        let (gx, gy) = gradients(&f, qw, qh);
+        let mut best = (f32::MIN, 0usize, 0usize, 0usize);
+        for (k, (n, pts)) in outlines.iter().enumerate() {
+            let n = *n as usize;
+            let mut m = 8;
+            while n + m + 1 < qw.min(qh) && m <= 360 {
+                let (ox, oy) = (qw - m - n, qh - m - n);
+                let c = outline_cos(&gx, &gy, qw, pts, ox, oy);
+                if c > best.0 {
+                    best = (c, k, ox, oy);
+                }
+                m += 2;
+            }
+        }
+        // Refine size and position around the best diagonal match.
+        let (_, k0, bx, by) = best;
+        let mut fine = (f32::MIN, 0usize, 0usize, 0usize);
+        let near = k0.saturating_sub(1)..(k0 + 2).min(outlines.len());
+        for (k, (n, pts)) in outlines.iter().enumerate().take(near.end).skip(near.start) {
+            let n = *n as usize;
+            for dy in -3i64..=3 {
+                for dx in -3i64..=3 {
+                    let (ox, oy) = (bx as i64 + dx, by as i64 + dy);
+                    if ox < 0 || oy < 0 || ox as usize + n >= qw || oy as usize + n >= qh {
+                        continue;
+                    }
+                    let c = outline_cos(&gx, &gy, qw, pts, ox as usize, oy as usize);
+                    if c > fine.0 {
+                        fine = (c, k, ox as usize, oy as usize);
+                    }
+                }
+            }
+        }
+        let (c, k, ox, oy) = fine;
+        let n = outlines[k].0;
+        if c >= TRACK_FIND_COS && !overlaps_fixed(qx + ox, qy + oy, n as usize) {
+            found.push((c, n, qx + ox, qy + oy));
+        }
+    }
+    // Group finds of the same logo; keep groups seen at least twice.
+    let mut tracks: Vec<Track> = Vec::new();
+    let mut left = found;
+    while let Some(&(_, n0, x0, y0)) = left.first() {
+        let (group, rest): (Vec<_>, Vec<_>) = left.into_iter().partition(|&(_, n, x, y)| {
+            n.abs_diff(n0) <= 4 && x.abs_diff(x0) <= 16 && y.abs_diff(y0) <= 16
+        });
+        left = rest;
+        if group.len() >= 2 && tracks.len() < 2 {
+            let mid = |mut v: Vec<f64>| median_mut(&mut v);
+            tracks.push(Track {
+                x: mid(group.iter().map(|g| g.2 as f64).collect()).round() as i64,
+                y: mid(group.iter().map(|g| g.3 as f64).collect()).round() as i64,
+                size: (mid(group.iter().map(|g| g.1 as f64).collect()) / 2.0).round() as u32 * 2,
+                score: mid(group.iter().map(|g| g.0 as f64).collect()) as f32,
+            });
+        }
+    }
+    tracks
+}
+
+fn median_mut(v: &mut [f64]) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// Find a tracked logo in one frame's luma and fit its strength. `None` when
+/// it is not visible in this frame.
+fn locate_track(y: &[u8], w: usize, h: usize, t: &Track, lo: f32, hi: f32) -> Option<Layer> {
+    let n = t.size as i64;
+    let r = TRACK_REACH;
+    // Region around the usual place, with a pixel to spare for gradients.
+    let rx = (t.x - r - 1).max(0);
+    let ry = (t.y - r - 1).max(0);
+    let rx1 = (t.x + n + r + 2).min(w as i64);
+    let ry1 = (t.y + n + r + 2).min(h as i64);
+    let (rw, rh) = ((rx1 - rx) as usize, (ry1 - ry) as usize);
+    if rw <= n as usize + 1 || rh <= n as usize + 1 {
+        return None;
+    }
+    let f: Vec<f32> = (0..rh)
+        .flat_map(|j| (0..rw).map(move |i| (i, j)))
+        .map(|(i, j)| {
+            let v = y[(ry as usize + j) * w + rx as usize + i] as f32;
+            (v - lo) * 255.0 / (hi - lo)
+        })
+        .collect();
+    let (gx, gy) = gradients(&f, rw, rh);
+    let pts = outline_at(t.size);
+    let mut best = (f32::MIN, 0usize, 0usize);
+    for oy in 0..rh - n as usize - 1 {
+        for ox in 0..rw - n as usize - 1 {
+            let c = outline_cos(&gx, &gy, rw, &pts, ox, oy);
+            if c > best.0 {
+                best = (c, ox, oy);
+            }
+        }
+    }
+    let (c, ox, oy) = best;
+    if c < TRACK_COS {
+        return None;
+    }
+    let img = RgbaImage::from_fn(rw as u32, rh as u32, |i, j| {
+        let g = f[j as usize * rw + i as usize].round().clamp(0.0, 255.0) as u8;
+        Rgba([g, g, g, 255])
+    });
+    let d = Detection {
+        variant: Variant::Original,
+        x: ox as u32,
+        y: oy as u32,
+        size: t.size,
+        gain: 1.0,
+        score: 0.0,
+    };
+    // The original logo's peak alpha is 0.5: allow 0.01 to 0.45.
+    let mut fit = fit_strength(&img, &d, 0.02, 0.9);
+    // On a flat background, the solid middle against the ring around it
+    // gives the strength directly; the outline score underrates soft logos.
+    if let Some(a) = core_vs_ring(&f, rw, &d) {
+        fit.gain = (a / 0.5).clamp(0.02, 0.9);
+    }
+    if fit.score < TRACK_SCORE {
+        return None;
+    }
+    Some(Layer::from_detection(&Detection {
+        x: rx as u32 + ox as u32,
+        y: ry as u32 + oy as u32,
+        ..fit
+    }))
+}
+
+/// Opacity of the logo `d` in the `w`-wide full-range image `f`, from the
+/// solid middle of the logo against the ring just outside it. `None` when the
+/// ring is not flat enough to tell.
+fn core_vs_ring(f: &[f32], w: usize, d: &Detection) -> Option<f32> {
+    const RING: i64 = 4;
+    let h = f.len() / w;
+    let n = d.size as i64;
+    let a = alpha_box(&Detection { gain: 1.0, ..*d });
+    let peak = a.iter().cloned().fold(0.0f32, f32::max);
+    let at = |x: i64, y: i64| -> f32 {
+        if x < 0 || y < 0 || x >= n || y >= n {
+            0.0
+        } else {
+            a[(y * n + x) as usize]
+        }
+    };
+    let (mut core, mut ring) = (Vec::new(), Vec::new());
+    for y in -RING..n + RING {
+        for x in -RING..n + RING {
+            let (fx, fy) = (d.x as i64 + x, d.y as i64 + y);
+            if fx < 0 || fy < 0 || fx as usize >= w || fy as usize >= h {
+                continue;
+            }
+            let v = f[fy as usize * w + fx as usize];
+            if at(x, y) >= 0.9 * peak {
+                core.push(v);
+            } else if at(x, y) == 0.0 {
+                let near = (-RING..=RING)
+                    .any(|dy| (-RING..=RING).any(|dx| at(x + dx, y + dy) > 0.02 * peak));
+                let touching = (-1..=1).any(|dy| (-1..=1).any(|dx| at(x + dx, y + dy) > 0.0));
+                if near && !touching {
+                    ring.push(v);
+                }
+            }
+        }
+    }
+    if core.len() < 8 || ring.len() < 16 {
+        return None;
+    }
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+    let (c, r) = (mean(&core), mean(&ring));
+    let sd = (ring.iter().map(|v| (v - r).powi(2)).sum::<f32>() / ring.len() as f32).sqrt();
+    let room = 255.0 - r;
+    if sd > 8.0 || room < 30.0 {
+        return None;
+    }
+    Some(((c - r) / room).max(0.0))
+}
+
+/// How soft the logo's edge is, judged by what removal leaves behind: for
+/// each blur width in [`SIGMAS`], the sampled frames are unblended and the
+/// gradient energy along the logo outline is summed; the width that leaves
+/// the least outline wins. `None` when the logo is not inside the quarters.
+fn edge_softness(
+    quarters: &[Vec<u8>],
+    qw: usize,
+    qx: usize,
+    qy: usize,
+    d: &Detection,
+    to_full: &impl Fn(u8) -> f32,
+) -> Option<f32> {
+    let qh = quarters.first()?.len() / qw.max(1);
+    let lx = (d.x as usize).checked_sub(SOFT_PAD + 1)?.checked_sub(qx)?;
+    let ly = (d.y as usize).checked_sub(SOFT_PAD + 1)?.checked_sub(qy)?;
+    let (_, n) = soft_alpha(d, 0.0);
+    let rn = n + 2;
+    if lx + rn > qw || ly + rn > qh {
+        return None;
+    }
+    // Outline band: where the sharp logo's opacity changes, widened by 2 px.
+    let (sharp, _) = soft_alpha(d, 0.0);
+    let peak = sharp.iter().cloned().fold(0.0f32, f32::max);
+    let mut band = vec![false; rn * rn];
+    for y in 0..n - 1 {
+        for x in 0..n - 1 {
+            let i = y * n + x;
+            if (sharp[i + 1] - sharp[i]).abs() + (sharp[i + n] - sharp[i]).abs() > 0.1 * peak {
+                for dy in 0..5 {
+                    for dx in 0..5 {
+                        let (bx, by) = (x + dx, y + dy);
+                        if bx >= 1 && by >= 1 && bx - 1 < rn && by - 1 < rn {
+                            band[(by - 1) * rn + bx - 1] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut best: Option<(f32, f32)> = None;
+    for sigma in SIGMAS {
+        let (a, _) = soft_alpha(d, sigma);
+        // `a` covers rn - 2 = n pixels starting one pixel inside the region.
+        let mut energy = 0.0f32;
+        for q in quarters {
+            let mut f = vec![0.0f32; rn * rn];
+            for y in 0..rn {
+                for x in 0..rn {
+                    let mut v = to_full(q[(ly + y) * qw + lx + x]);
+                    if x >= 1 && y >= 1 && x - 1 < n && y - 1 < n {
+                        let al = a[(y - 1) * n + x - 1].min(0.99);
+                        v = (v - al * 255.0) / (1.0 - al);
+                    }
+                    f[y * rn + x] = v;
+                }
+            }
+            for y in 0..rn - 1 {
+                for x in 0..rn - 1 {
+                    let i = y * rn + x;
+                    if band[i] {
+                        let gx = f[i + 1] - f[i];
+                        let gy = f[i + rn] - f[i];
+                        // Cap so texture and motion do not dominate.
+                        energy += (gx * gx + gy * gy).min(400.0);
+                    }
+                }
+            }
+        }
+        if best.is_none_or(|b| energy < b.0) {
+            best = Some((energy, sigma));
+        }
+    }
+    best.map(|b| b.1)
 }
 
 /// Convert a 4:2:0 frame to RGBA for previews.

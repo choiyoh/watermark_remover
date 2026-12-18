@@ -53,6 +53,18 @@ fn removes_logo_from_video() {
         score: 1.0,
     };
     let a = alpha_box(&logo);
+    // A second, smaller logo that appears in some frames only and drifts, as
+    // when the image the video was made from already had a watermark.
+    let echo = |t: usize| -> Option<Detection> {
+        (15..36).contains(&t).then(|| Detection {
+            variant: Variant::Original,
+            x: (W - 30 - 24) as u32 - (t as u32 - 15) / 7,
+            y: (H - 30 - 24) as u32 - (t as u32 - 15) / 7,
+            size: 24,
+            gain: 0.5,
+            score: 1.0,
+        })
+    };
     for (path, with_logo) in [(&clean_src, false), (&marked, true)] {
         let mut enc = Command::new(&ff)
             .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray"])
@@ -73,6 +85,13 @@ fn removes_logo_from_video() {
                         let k = a[(ly * 36 + lx) as usize];
                         v = v + k * (255.0 - v);
                     }
+                    if let Some(e) = echo(t).filter(|_| with_logo) {
+                        let (ex, ey) = (x as i64 - e.x as i64, y as i64 - e.y as i64);
+                        if ex >= 0 && ey >= 0 && ex < 24 && ey < 24 {
+                            let k = alpha_box(&e)[(ey * 24 + ex) as usize];
+                            v = v + k * (255.0 - v);
+                        }
+                    }
                     f[y * W + x] = v.round() as u8;
                 }
             }
@@ -89,6 +108,7 @@ fn removes_logo_from_video() {
         "{d:?}"
     );
     assert!(d.size.abs_diff(36) <= 1, "{d:?}");
+    assert_eq!(analysis.tracks.len(), 1, "{:?}", analysis.tracks);
     clean_video(&ff, &marked, &out, &analysis, &mut |_| {}).unwrap();
 
     // Inside the logo box, the cleaned video must be close to the logo-free one.
@@ -98,6 +118,30 @@ fn removes_logo_from_video() {
         luma_frames(&ff, &marked),
     );
     assert_eq!(want.len(), got.len());
+    let err_in =
+        |frames: &[Vec<u8>], bx: usize, by: usize, n: usize, ts: std::ops::Range<usize>| {
+            let (mut sum, mut cnt) = (0.0f64, 0.0f64);
+            for t in ts {
+                let (f, g) = (&frames[t], &want[t]);
+                for y in by..by + n {
+                    for x in bx..bx + n {
+                        sum += (f[y * W + x] as f64 - g[y * W + x] as f64).abs();
+                        cnt += 1.0;
+                    }
+                }
+            }
+            sum / cnt
+        };
+    let (ex, ey) = (W - 30 - 24 - 3, H - 30 - 24 - 3);
+    let (s_before, s_after) = (
+        err_in(&before, ex, ey, 27, 15..36),
+        err_in(&got, ex, ey, 27, 15..36),
+    );
+    eprintln!("mean error in the moving logo box: {s_before:.2} -> {s_after:.2}");
+    assert!(
+        s_after < s_before / 3.0,
+        "moving logo: {s_before:.2} -> {s_after:.2}"
+    );
     let err = |frames: &[Vec<u8>]| {
         let (mut sum, mut n) = (0.0f64, 0.0f64);
         for (f, g) in frames.iter().zip(&want) {
@@ -119,6 +163,6 @@ fn removes_logo_from_video() {
 
     // A video without the logo is left alone.
     let none = analyze_video(&ff, &clean_src, DEFAULT_THRESHOLD).unwrap();
-    assert!(none.detections.is_empty(), "{:?}", none.detections);
+    assert!(!none.found(), "{:?} {:?}", none.detections, none.tracks);
     std::fs::remove_dir_all(&dir).unwrap();
 }

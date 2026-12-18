@@ -175,7 +175,7 @@ fn load_and_process(app: &AppHandle, path: &str) -> Result<Loaded, String> {
             before: DynamicImage::ImageRgba8(a.frame_before.clone()),
             out: Outcome {
                 image: DynamicImage::ImageRgba8(a.frame_after.clone()),
-                detection: a.detections.first().copied(),
+                detection: a.main(),
                 detections: a.detections.clone(),
                 best: a.best,
             },
