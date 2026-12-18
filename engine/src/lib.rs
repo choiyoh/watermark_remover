@@ -374,6 +374,28 @@ fn refine_gain(img: &RgbaImage, d: &mut Detection, lo: f32, hi: f32) {
     }
 }
 
+/// Refit the strength of the logo `d` (its kind, size and position) to the
+/// best score with a gain between `lo` and `hi` times its alpha map, in steps
+/// of 0.01. The logo box must lie inside `img`.
+pub fn fit_strength(img: &RgbaImage, d: &Detection, lo: f32, hi: f32) -> Detection {
+    let map = map_at(d.variant, d.size);
+    let mut out = Detection {
+        gain: lo,
+        score: f32::MIN,
+        ..*d
+    };
+    let steps = ((hi - lo) / 0.01).round().max(0.0) as i32;
+    for step in 0..=steps {
+        let g = lo + step as f32 * 0.01;
+        let s = score_at(img, &map, d.x as i64, d.y as i64, g);
+        if s > out.score {
+            out.score = s;
+            out.gain = g;
+        }
+    }
+    out
+}
+
 /// Smallest and largest logo box tried by the scaled search, and its step.
 const SCALED_MIN: usize = 40;
 const SCALED_MAX: usize = 200;

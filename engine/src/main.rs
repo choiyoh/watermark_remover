@@ -52,11 +52,21 @@ fn run_one(src: &Path, out_dir: Option<&Path>, threshold: f32) -> Result<String>
     let found = if is_video(src) {
         let ff = find_ffmpeg(&[]).context("videos need ffmpeg on PATH (or set GWR_FFMPEG)")?;
         let a = analyze_video(&ff, src, threshold)?;
-        if a.detections.is_empty() {
+        if !a.found() {
             Err(a.best)
         } else {
             clean_video(&ff, src, &dst, &a, &mut |_| {})?;
-            Ok(a.detections)
+            let mut ds = a.detections.clone();
+            ds.extend(
+                a.tracks
+                    .iter()
+                    .filter(|_| a.detections.is_empty())
+                    .filter_map(|_| a.main()),
+            );
+            if !a.tracks.is_empty() {
+                eprintln!("{}: also tracking {:?}", src.display(), a.tracks);
+            }
+            Ok(ds)
         }
     } else if is_gif {
         let bytes = std::fs::read(src).with_context(|| format!("reading {}", src.display()))?;
