@@ -2,17 +2,24 @@
 //!
 //! Images are not kept in memory between calls. Each command re-reads the file
 //! and re-runs the engine (a few tens of ms per image), so a batch of hundreds
-//! of large images stays light.
+//! of large images stays light. Videos take seconds to analyze, so their
+//! analysis (a few small frames) is cached by path.
+
+mod ffmpeg;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use gwr_engine::animation::process_gif;
+use gwr_engine::video::{VideoAnalysis, analyze_video, clean_video, is_video, output_extension};
 use gwr_engine::{DEFAULT_THRESHOLD, Detection, Outcome, process};
 use image::{DynamicImage, ImageFormat, imageops::FilterType};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Emitter};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+use tauri::{AppHandle, Emitter, Manager};
 
 const IMAGE_EXTS: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"];
 const THUMB_SIZE: u32 = 160;
@@ -24,6 +31,7 @@ fn is_image(p: &Path) -> bool {
     p.extension()
         .map(|e| IMAGE_EXTS.contains(&e.to_string_lossy().to_lowercase().as_str()))
         .unwrap_or(false)
+        || is_video(p)
 }
 
 fn is_our_output(p: &Path) -> bool {
@@ -113,11 +121,45 @@ fn encode(img: &DynamicImage, fmt: ImageFormat) -> Result<String, String> {
 }
 
 /// One processed file. For a GIF, `before` and `out.image` show its first
-/// frame and `gif` holds the cleaned file.
+/// frame and `gif` holds the cleaned file. For a video they show a frame from
+/// its middle and `video` holds the analysis used to save it.
 struct Loaded {
     before: DynamicImage,
     out: Outcome,
     gif: Option<Vec<u8>>,
+    video: Option<Arc<VideoAnalysis>>,
+}
+
+/// A video's analysis and the file modification time it belongs to.
+type CachedVideo = (Option<SystemTime>, Arc<VideoAnalysis>);
+
+/// Video analyses by path, valid while the file's modification time matches.
+#[derive(Default)]
+struct VideoCache(Mutex<HashMap<String, CachedVideo>>);
+
+fn mtime(path: &str) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn video_analysis(app: &AppHandle, path: &str) -> Result<Arc<VideoAnalysis>, String> {
+    let cache = app.state::<VideoCache>();
+    let stamp = mtime(path);
+    if let Some((t, a)) = cache.0.lock().unwrap().get(path)
+        && *t == stamp
+    {
+        return Ok(a.clone());
+    }
+    let ff = ffmpeg::find(app).ok_or("ffmpeg_missing")?;
+    let a = Arc::new(
+        analyze_video(&ff, Path::new(path), DEFAULT_THRESHOLD)
+            .map_err(|e| format!("open_failed: {e:#}"))?,
+    );
+    cache
+        .0
+        .lock()
+        .unwrap()
+        .insert(path.to_string(), (stamp, a.clone()));
+    Ok(a)
 }
 
 fn is_gif(path: &str) -> bool {
@@ -126,7 +168,21 @@ fn is_gif(path: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
 }
 
-fn load_and_process(path: &str) -> Result<Loaded, String> {
+fn load_and_process(app: &AppHandle, path: &str) -> Result<Loaded, String> {
+    if is_video(Path::new(path)) {
+        let a = video_analysis(app, path)?;
+        return Ok(Loaded {
+            before: DynamicImage::ImageRgba8(a.frame_before.clone()),
+            out: Outcome {
+                image: DynamicImage::ImageRgba8(a.frame_after.clone()),
+                detection: a.detections.first().copied(),
+                detections: a.detections.clone(),
+                best: a.best,
+            },
+            gif: None,
+            video: Some(a),
+        });
+    }
     if is_gif(path) {
         let bytes = std::fs::read(path).map_err(|e| format!("open_failed: {e}"))?;
         let g = process_gif(&bytes, DEFAULT_THRESHOLD).map_err(|e| format!("open_failed: {e}"))?;
@@ -139,6 +195,7 @@ fn load_and_process(path: &str) -> Result<Loaded, String> {
                 best: g.best,
             },
             gif: g.data,
+            video: None,
         });
     }
     let img = image::open(path).map_err(|e| format!("open_failed: {e}"))?;
@@ -147,11 +204,12 @@ fn load_and_process(path: &str) -> Result<Loaded, String> {
         before: img,
         out,
         gif: None,
+        video: None,
     })
 }
 
-fn analyze(job: &Job) -> ItemUpdate {
-    match load_and_process(&job.path) {
+fn analyze(app: &AppHandle, job: &Job) -> ItemUpdate {
+    match load_and_process(app, &job.path) {
         Err(e) => ItemUpdate {
             id: job.id,
             status: "error",
@@ -186,7 +244,7 @@ fn analyze(job: &Job) -> ItemUpdate {
 async fn process_batch(app: AppHandle, jobs: Vec<Job>) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         jobs.par_iter().for_each(|job| {
-            let _ = app.emit("item-update", analyze(job));
+            let _ = app.emit("item-update", analyze(&app, job));
         });
         let _ = app.emit("batch-done", ());
     })
@@ -212,11 +270,11 @@ fn zoom_crop(img: &DynamicImage, d: &Detection) -> DynamicImage {
 }
 
 #[tauri::command]
-async fn get_preview(path: String) -> Result<Preview, String> {
+async fn get_preview(app: AppHandle, path: String) -> Result<Preview, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let Loaded {
             before: img, out, ..
-        } = load_and_process(&path)?;
+        } = load_and_process(&app, &path)?;
         let small = |i: &DynamicImage| i.resize(PREVIEW_SIZE, PREVIEW_SIZE, FilterType::Triangle);
         let (zb, za) = match &out.detection {
             Some(d) => (
@@ -239,10 +297,13 @@ async fn get_preview(path: String) -> Result<Preview, String> {
 /// `<stem>_clean.<ext>` in `dir`, adding ` (2)`, ` (3)`… instead of overwriting.
 fn output_path(src: &Path, dir: &Path) -> PathBuf {
     let stem = src.file_stem().unwrap_or_default().to_string_lossy();
-    let ext = src
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_else(|| "png".into());
+    let ext = if is_video(src) {
+        output_extension(src).to_string()
+    } else {
+        src.extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_else(|| "png".into())
+    };
     let mut p = dir.join(format!("{stem}_clean.{ext}"));
     let mut n = 2;
     while p.exists() {
@@ -256,9 +317,17 @@ fn save_err(e: impl std::fmt::Display) -> String {
     format!("save_failed: {e}")
 }
 
-fn save_one(path: &str, out_dir: Option<&str>) -> Result<String, String> {
+#[derive(Serialize, Clone)]
+struct SaveProgress {
+    id: u64,
+    progress: f32,
+}
+
+fn save_one(app: &AppHandle, id: u64, path: &str, out_dir: Option<&str>) -> Result<String, String> {
     let src = Path::new(path);
-    let Loaded { out, gif, .. } = load_and_process(path)?;
+    let Loaded {
+        out, gif, video, ..
+    } = load_and_process(app, path)?;
     if out.detection.is_none() {
         return Err("no_watermark".into());
     }
@@ -269,6 +338,18 @@ fn save_one(path: &str, out_dir: Option<&str>) -> Result<String, String> {
     let dst = output_path(src, &dir);
     if let Some(data) = gif {
         std::fs::write(&dst, data).map_err(save_err)?;
+        return Ok(dst.to_string_lossy().into_owned());
+    }
+    if let Some(a) = video {
+        let ff = ffmpeg::find(app).ok_or("ffmpeg_missing")?;
+        let mut last = -1.0f32;
+        clean_video(&ff, src, &dst, &a, &mut |p| {
+            if p - last >= 0.01 || p >= 1.0 {
+                last = p;
+                let _ = app.emit("save-progress", SaveProgress { id, progress: p });
+            }
+        })
+        .map_err(|e| save_err(format!("{e:#}")))?;
         return Ok(dst.to_string_lossy().into_owned());
     }
     match ImageFormat::from_path(&dst) {
@@ -299,7 +380,7 @@ struct SaveResult {
 async fn save_batch(app: AppHandle, jobs: Vec<Job>, out_dir: Option<String>) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         jobs.par_iter().for_each(|job| {
-            let r = save_one(&job.path, out_dir.as_deref());
+            let r = save_one(&app, job.id, &job.path, out_dir.as_deref());
             let _ = app.emit(
                 "save-update",
                 SaveResult {
@@ -314,8 +395,23 @@ async fn save_batch(app: AppHandle, jobs: Vec<Job>, out_dir: Option<String>) -> 
     .map_err(|e| e.to_string())
 }
 
+/// Whether videos can be processed (an ffmpeg was found).
+#[tauri::command]
+fn ffmpeg_ready(app: AppHandle) -> bool {
+    ffmpeg::find(&app).is_some()
+}
+
+/// Download ffmpeg for videos. Emits `ffmpeg-progress`.
+#[tauri::command]
+async fn install_ffmpeg(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || ffmpeg::install(&app).map(|_| ()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 pub fn run() {
     tauri::Builder::default()
+        .manage(VideoCache::default())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             expand_paths,
@@ -323,7 +419,9 @@ pub fn run() {
             system_locales,
             process_batch,
             get_preview,
-            save_batch
+            save_batch,
+            ffmpeg_ready,
+            install_ffmpeg
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -341,6 +439,10 @@ mod tests {
         assert_eq!(output_path(&src, &dir), dir.join("a_clean.png"));
         std::fs::write(dir.join("a_clean.png"), b"x").unwrap();
         assert_eq!(output_path(&src, &dir), dir.join("a_clean (2).png"));
+        assert_eq!(
+            output_path(&dir.join("v.webm"), &dir),
+            dir.join("v_clean.mp4")
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -348,7 +450,15 @@ mod tests {
     fn expand_skips_outputs_and_non_images() {
         let dir = std::env::temp_dir().join(format!("gwr-exp-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
-        for f in ["b.png", "a.JPG", "a_clean.png", "notes.txt", "sub/c.webp"] {
+        for f in [
+            "b.png",
+            "a.JPG",
+            "a_clean.png",
+            "notes.txt",
+            "sub/c.webp",
+            "v.MP4",
+            "v_clean.mp4",
+        ] {
             std::fs::write(dir.join(f), b"x").unwrap();
         }
         let got = expand_paths(vec![dir.to_string_lossy().into_owned()]);
@@ -362,7 +472,7 @@ mod tests {
                     .replace('\\', "/")
             })
             .collect();
-        assert_eq!(names, ["a.JPG", "b.png", "sub/c.webp"]);
+        assert_eq!(names, ["a.JPG", "b.png", "sub/c.webp", "v.MP4"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -5,6 +5,7 @@
 //! Only the visible logo is handled. The invisible SynthID watermark is out of scope.
 
 pub mod animation;
+pub mod video;
 
 use image::imageops::{self, FilterType};
 use image::{DynamicImage, ImageBuffer, Luma, Rgba, RgbaImage};
@@ -32,16 +33,21 @@ pub enum Variant {
     /// Animated GIFs from Gemini (640x360): the Gemini logo in a 24 px box,
     /// 48 px margin, alpha 0.30.
     Gif,
+    /// Videos from Gemini / Veo (measured on 1080x1920): the Gemini logo in a
+    /// 72 px box, 144 px margin, alpha 0.30.
+    Video,
 }
 
 impl Variant {
-    pub const ALL: [Variant; 4] = [
+    pub const ALL: [Variant; 5] = [
         Variant::Original,
         Variant::PreviewCopy,
         Variant::Flow,
         Variant::Gif,
+        Variant::Video,
     ];
     /// Distinct logo shapes, used when searching at other sizes and positions.
+    /// (The video logo has the original's shape; videos refit the strength.)
     const SHAPES: [Variant; 2] = [Variant::Original, Variant::Flow];
 
     pub fn name(self) -> &'static str {
@@ -50,6 +56,7 @@ impl Variant {
             Variant::PreviewCopy => "preview-copy",
             Variant::Flow => "flow",
             Variant::Gif => "gif",
+            Variant::Video => "video",
         }
     }
 
@@ -59,6 +66,7 @@ impl Variant {
             Variant::PreviewCopy => 96,
             Variant::Flow => 200,
             Variant::Gif => 48,
+            Variant::Video => 144,
         }
     }
 
@@ -67,6 +75,7 @@ impl Variant {
         static PREVIEW: OnceLock<AlphaMap> = OnceLock::new();
         static FLOW: OnceLock<AlphaMap> = OnceLock::new();
         static GIF: OnceLock<AlphaMap> = OnceLock::new();
+        static VIDEO: OnceLock<AlphaMap> = OnceLock::new();
         match self {
             Variant::Original => ORIGINAL.get_or_init(|| {
                 AlphaMap::from_png(include_bytes!("../../assets/gemini_alpha_96.png"))
@@ -80,9 +89,23 @@ impl Variant {
             Variant::Gif => GIF.get_or_init(|| {
                 AlphaMap::from_png(include_bytes!("../../assets/gemini_alpha_24_gif.png"))
             }),
+            // Same shape as the original download, resampled and rescaled
+            // from its 0.50 peak to the 0.30 measured in videos.
+            Variant::Video => VIDEO.get_or_init(|| {
+                let m = Variant::Original.alpha().scaled(VIDEO_LOGO);
+                let peak = m.a.iter().cloned().fold(0.0f32, f32::max);
+                let k = VIDEO_ALPHA / peak;
+                AlphaMap::new(VIDEO_LOGO, m.a.iter().map(|a| a * k).collect())
+            }),
         }
     }
 }
+
+/// Logo box (px) and peak opacity of the video watermark.
+const VIDEO_LOGO: usize = 72;
+const VIDEO_ALPHA: f32 = 0.30;
+/// Short side (px) of the video the logo was measured on.
+const VIDEO_SHORT: i64 = 1080;
 
 /// Per-pixel logo opacity, plus a weight map that marks the logo's edges.
 #[derive(Clone)]
@@ -264,6 +287,24 @@ fn detect_with(img: &RgbaImage, scaled: bool) -> Option<Detection> {
         let n = map.size as i64;
         let (ex, ey) = (w - v.margin() - n, h - v.margin() - n);
         consider(&mut best, img, v, map, ex, ey, SEARCH_RADIUS, 1.0);
+    }
+    // Videos at other resolutions: logo and margin scale with the short side.
+    let short = w.min(h);
+    let n = (VIDEO_LOGO as i64 * short + VIDEO_SHORT / 2) / VIDEO_SHORT;
+    if n != VIDEO_LOGO as i64 && n >= 16 {
+        let map = map_at(Variant::Video, n as u32);
+        let m = (Variant::Video.margin() * short + VIDEO_SHORT / 2) / VIDEO_SHORT;
+        let (ex, ey) = (w - m - n, h - m - n);
+        consider(
+            &mut best,
+            img,
+            Variant::Video,
+            &map,
+            ex,
+            ey,
+            SEARCH_RADIUS,
+            1.0,
+        );
     }
     if let Some(d) = best.as_mut() {
         refine_gain(img, d, 0.8, 1.2);

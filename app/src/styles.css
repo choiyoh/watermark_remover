@@ -392,3 +392,13 @@ select.lang {
   border-radius: 8px;
   padding: 6px 8px;
 }
+.notice.ffmpeg {
+  margin: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 13px;
+}
+.notice.ffmpeg .error {
+  color: var(--err);
+}

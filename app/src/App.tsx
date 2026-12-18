@@ -24,8 +24,13 @@ import {
   systemLocales,
   onItemUpdate,
   onSaveUpdate,
+  onSaveProgress,
+  onFfmpegProgress,
+  installFfmpeg,
+  isVideo,
   processBatch,
   saveBatch,
+  VIDEO_EXTS,
 } from "./api";
 
 export default function App() {
@@ -56,6 +61,9 @@ export default function App() {
   const [dragging, setDragging] = useState(false);
   const [outDir, setOutDir] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  // Downloading the video tool: null = idle, else 0..1.
+  const [ffProgress, setFfProgress] = useState<number | null>(null);
+  const [ffError, setFfError] = useState<string | null>(null);
   const nextId = useRef(1);
   const pathsSeen = useRef(new Set<string>());
 
@@ -67,9 +75,15 @@ export default function App() {
       ),
       onSaveUpdate((r) =>
         setItems((xs) =>
-          xs.map((x) => (x.id === r.id ? { ...x, saved: r.saved, saveError: r.error } : x)),
+          xs.map((x) =>
+            x.id === r.id ? { ...x, saved: r.saved, saveError: r.error, saveProgress: null } : x,
+          ),
         ),
       ),
+      onSaveProgress((p) =>
+        setItems((xs) => xs.map((x) => (x.id === p.id ? { ...x, saveProgress: p.progress } : x))),
+      ),
+      onFfmpegProgress((p) => setFfProgress(p.total > 0 ? p.received / p.total : 0)),
     ];
     return () => subs.forEach((p) => p.then((un) => un()));
   }, []);
@@ -118,7 +132,12 @@ export default function App() {
   const pickFiles = async () => {
     const r = await open({
       multiple: true,
-      filters: [{ name: t.imagesFilter, extensions: ["png", "jpg", "jpeg", "webp", "gif"] }],
+      filters: [
+        {
+          name: t.imagesFilter,
+          extensions: ["png", "jpg", "jpeg", "webp", "gif", ...VIDEO_EXTS],
+        },
+      ],
     });
     if (r) addPaths(Array.isArray(r) ? r : [r]);
   };
@@ -162,6 +181,26 @@ export default function App() {
     setItems([]);
     setSelected(null);
     pathsSeen.current.clear();
+  };
+
+  // Videos waiting for the video tool.
+  const needFfmpeg = items.filter((x) => x.status === "error" && x.error === "ffmpeg_missing");
+
+  const getFfmpeg = async () => {
+    setFfError(null);
+    setFfProgress(0);
+    try {
+      await installFfmpeg();
+      const ids = new Set(needFfmpeg.map((x) => x.id));
+      setItems((xs) =>
+        xs.map((x) => (ids.has(x.id) ? { ...x, status: "waiting", error: null } : x)),
+      );
+      await processBatch(needFfmpeg.map(({ id, path }) => ({ id, path })));
+    } catch (e) {
+      setFfError(String(e));
+    } finally {
+      setFfProgress(null);
+    }
   };
 
   const current = items.find((x) => x.id === selected) ?? null;
@@ -220,6 +259,21 @@ export default function App() {
             <div className="summary">
               {t.summary(counts).filter(Boolean).join(" · ")}
             </div>
+            {needFfmpeg.length > 0 && (
+              <div className="notice ffmpeg">
+                <div>{t.ffmpegNeeded}</div>
+                {ffError && <div className="error small">{errorText(t, ffError)}</div>}
+                <button
+                  className="primary"
+                  disabled={ffProgress !== null}
+                  onClick={getFfmpeg}
+                >
+                  {ffProgress !== null
+                    ? t.ffmpegInstalling(Math.round(ffProgress * 100))
+                    : t.ffmpegInstall}
+                </button>
+              </div>
+            )}
             <ul>
               {items.map((x) => (
                 <li
@@ -241,7 +295,11 @@ export default function App() {
                       {x.name}
                     </div>
                     <div className={`badge ${x.status}`}>
-                      {x.saved ? t.saved : t.status[x.status]}
+                      {x.saved
+                        ? t.saved
+                        : x.saveProgress != null
+                          ? `${t.saving} ${Math.round(x.saveProgress * 100)}%`
+                          : t.status[x.status]}
                     </div>
                   </div>
                   <button
@@ -299,7 +357,7 @@ function Viewer({ item }: { item: Item }) {
             {item.name}
           </div>
           <div className="muted small">
-            {item.width && `${item.width}×${item.height}`}
+            {item.width ? `${item.width}×${item.height}` : null}
             {item.variant && ` · ${t.variant[item.variant]}`}
             {item.saved && ` · ${t.savedAt(item.saved)}`}
             {item.saveError && ` · ${errorText(t, item.saveError)}`}
@@ -318,6 +376,7 @@ function Viewer({ item }: { item: Item }) {
       </div>
 
       {item.status === "error" && <div className="notice error">{errorText(t, item.error)}</div>}
+      {item.status === "done" && isVideo(item.path) && <div className="notice">{t.videoNote}</div>}
       {item.status === "clean" && (
         <div className="notice">{t.noWatermark}</div>
       )}
