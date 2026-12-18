@@ -12,6 +12,7 @@ Aplicación de escritorio para Windows y macOS que elimina el logotipo de destel
 - **Detección automática**: distingue la descarga original (logotipo de 96 px) de una copia tomada de la vista previa (logotipo de 48 px) y procesa ambas. También funciona con imágenes de Nano Banana guardadas desde Google Flow (un logotipo con otra forma y más alejado de la esquina), y en imágenes redimensionadas busca otros tamaños de logotipo. Si el logotipo quedó estampado varias veces (pasa al regenerar o editar repetidamente en Gemini), aunque estén superpuestos, se quitan capa por capa. Las imágenes sin logotipo no se tocan.
 - **Eliminación limpia**: el logotipo es un blanco semitransparente superpuesto, así que la app recalcula los píxeles originales en lugar de pintar encima. El resultado es casi idéntico a la imagen antes del logotipo.
 - **Comparación antes/después**: compara con un control deslizante o amplía la zona del logotipo.
+- **Vídeos** (MP4, MOV, WebM, MKV): el logotipo se busca en el promedio de fotogramas de todo el vídeo y se quita de cada fotograma; el sonido se conserva. El resultado se guarda como MP4 H.264 (MOV sigue siendo MOV). Los vídeos necesitan FFmpeg: si no está instalado, la app ofrece descargarlo una vez (unos 20–30 MB, verificado con una suma de comprobación fija).
 - **Guardado seguro**: guarda `nombre_clean.ext` junto al original o en la carpeta que elijas. Los originales nunca se modifican ni se sobrescriben.
 - **Sin conexión**: todo se procesa en tu ordenador. No se sube nada.
 - **Cinco idiomas**: coreano, inglés, japonés, chino y español, según el idioma del sistema. También puedes cambiarlo en el menú de arriba a la derecha.
@@ -57,6 +58,7 @@ Gemini mezcla un logotipo blanco en la esquina inferior derecha: `resultado = α
 | Copia de la vista previa | 48 × 48 px | 96 px | aprox. 30 % |
 | Google Flow (Nano Banana, 2720 × 1530) | caja de 112 × 112 px, estrella más gruesa | 200 px | aprox. 33 % |
 | GIF de Gemini (640 × 360) | 24 × 24 px | 48 px | aprox. 30 % |
+| Vídeo de Gemini (1080 × 1920; otros tamaños escalan con el lado corto) | 72 × 72 px | 144 px | aprox. 30 % |
 
 Si ninguno encaja (por ejemplo, una imagen redimensionada), la app busca tamaños de logotipo de 40 a 200 px con el mismo margen derecho e inferior.
 

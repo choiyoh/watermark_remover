@@ -9,7 +9,7 @@ export interface Item {
   path: string;
   name: string;
   status: Status;
-  variant?: "original" | "preview-copy" | "flow" | "gif" | null;
+  variant?: "original" | "preview-copy" | "flow" | "gif" | "video" | null;
   score?: number | null;
   width?: number;
   height?: number;
@@ -17,6 +17,8 @@ export interface Item {
   error?: string | null;
   saved?: string | null;
   saveError?: string | null;
+  /** 0..1 while a video is being saved. */
+  saveProgress?: number | null;
 }
 
 export interface ItemUpdate {
@@ -52,6 +54,22 @@ export const processBatch = (jobs: Job[]) => invoke<void>("process_batch", { job
 export const getPreview = (path: string) => invoke<Preview>("get_preview", { path });
 export const saveBatch = (jobs: Job[], outDir: string | null) =>
   invoke<void>("save_batch", { jobs, outDir });
+
+export const ffmpegReady = () => invoke<boolean>("ffmpeg_ready");
+export const installFfmpeg = () => invoke<void>("install_ffmpeg");
+
+export const onFfmpegProgress = (
+  cb: (p: { received: number; total: number }) => void,
+): Promise<UnlistenFn> =>
+  listen<{ received: number; total: number }>("ffmpeg-progress", (e) => cb(e.payload));
+export const onSaveProgress = (
+  cb: (p: { id: number; progress: number }) => void,
+): Promise<UnlistenFn> =>
+  listen<{ id: number; progress: number }>("save-progress", (e) => cb(e.payload));
+
+export const VIDEO_EXTS = ["mp4", "mov", "m4v", "webm", "mkv", "avi"];
+export const isVideo = (p: string) =>
+  VIDEO_EXTS.includes((p.split(".").pop() ?? "").toLowerCase());
 
 export const onItemUpdate = (cb: (u: ItemUpdate) => void): Promise<UnlistenFn> =>
   listen<ItemUpdate>("item-update", (e) => cb(e.payload));

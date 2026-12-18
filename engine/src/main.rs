@@ -1,10 +1,12 @@
 //! `gwr` — batch command-line front end for the watermark engine.
 //!
 //! Usage: gwr [-o OUT_DIR] [--threshold T] FILE...
+//! Videos (mp4, mov, webm, …) need an `ffmpeg` program on PATH or in `$GWR_FFMPEG`.
 //! Writes `<name>_clean.<ext>` next to each input (or into OUT_DIR).
 
 use anyhow::{Context, Result, bail};
 use gwr_engine::animation::process_gif;
+use gwr_engine::video::{analyze_video, clean_video, find_ffmpeg, is_video, output_extension};
 use gwr_engine::{DEFAULT_THRESHOLD, Detection, process};
 use image::ImageFormat;
 use rayon::prelude::*;
@@ -12,10 +14,13 @@ use std::path::{Path, PathBuf};
 
 fn output_path(src: &Path, out_dir: Option<&Path>) -> PathBuf {
     let stem = src.file_stem().unwrap_or_default().to_string_lossy();
-    let ext = src
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_else(|| "png".into());
+    let ext = if is_video(src) {
+        output_extension(src).to_string()
+    } else {
+        src.extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_else(|| "png".into())
+    };
     let dir = out_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| src.parent().map(Path::to_path_buf).unwrap_or_default());
@@ -44,7 +49,16 @@ fn run_one(src: &Path, out_dir: Option<&Path>, threshold: f32) -> Result<String>
     let is_gif = src
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
-    let found = if is_gif {
+    let found = if is_video(src) {
+        let ff = find_ffmpeg(&[]).context("videos need ffmpeg on PATH (or set GWR_FFMPEG)")?;
+        let a = analyze_video(&ff, src, threshold)?;
+        if a.detections.is_empty() {
+            Err(a.best)
+        } else {
+            clean_video(&ff, src, &dst, &a, &mut |_| {})?;
+            Ok(a.detections)
+        }
+    } else if is_gif {
         let bytes = std::fs::read(src).with_context(|| format!("reading {}", src.display()))?;
         let out = process_gif(&bytes, threshold)?;
         match out.data {
