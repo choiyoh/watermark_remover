@@ -99,6 +99,64 @@ fn leaves_images_without_logo_alone() {
     assert_eq!(out.image.to_rgba8(), src.to_rgba8());
 }
 
+/// Cream paper with rows of black letter-like shapes (stems, bars and rings).
+fn printed_page(seed: u32) -> RgbaImage {
+    RgbaImage::from_fn(320, 320, |x, y| {
+        let (cx, cy) = ((x + seed * 7) / 30, (y + seed * 5) / 50);
+        let (lx, ly) = ((x + seed * 7) % 30, (y + seed * 5) % 50);
+        let kind = (cx * 31 + cy * 17 + seed) % 4;
+        let body = (3..27).contains(&lx) && (4..44).contains(&ly);
+        let ink = body
+            && match kind {
+                0 => lx < 10 || (20..27).contains(&ly),
+                1 => {
+                    let r = (lx as f32 - 15.0).hypot((ly as f32 - 24.0) * 0.6);
+                    (6.0..12.0).contains(&r)
+                }
+                2 => ly < 11 || (12..19).contains(&lx),
+                _ => (lx + ly / 2) % 24 < 8,
+            };
+        let v = if ink { [4, 6, 5] } else { [246, 235, 220] };
+        Rgba([v[0], v[1], v[2], 255])
+    })
+}
+
+#[test]
+fn removes_logo_printed_over_text() {
+    let map = image::load_from_memory(include_bytes!("../../assets/gemini_alpha_96.png"))
+        .unwrap()
+        .into_luma16();
+    for seed in 0..12 {
+        let page = printed_page(seed);
+        let mut marked = page.clone();
+        for (x, y, a) in map.enumerate_pixels() {
+            let a = a.0[0] as f32 / 65535.0;
+            let p = marked.get_pixel_mut(160 + x, 160 + y);
+            for c in 0..3 {
+                p.0[c] = (p.0[c] as f32 * (1.0 - a) + 255.0 * a).round() as u8;
+            }
+        }
+        let out = process(&DynamicImage::ImageRgba8(marked), DEFAULT_THRESHOLD);
+        assert_eq!(out.detections.len(), 1, "{seed}: {:?}", out.detections);
+        let d = out.detections[0];
+        assert_eq!((d.variant, d.x, d.y), (Variant::Original, 160, 160));
+        let worst = (out.image.to_rgba8().pixels().zip(page.pixels()))
+            .flat_map(|(a, b)| (0..3).map(move |c| a.0[c].abs_diff(b.0[c])))
+            .max()
+            .unwrap();
+        assert!(worst <= 12, "{seed}: off by {worst} ({d:?})");
+    }
+}
+
+#[test]
+fn leaves_text_without_logo_alone() {
+    for seed in 0..12 {
+        let page = DynamicImage::ImageRgba8(printed_page(seed));
+        let out = process(&page, DEFAULT_THRESHOLD);
+        assert!(out.detections.is_empty(), "{seed}: {:?}", out.detections);
+    }
+}
+
 #[test]
 fn keeps_rgb_and_rgba_formats() {
     let rgb = DynamicImage::ImageRgb8(fixture("sample1").to_rgb8());

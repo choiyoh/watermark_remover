@@ -268,6 +268,108 @@ fn score_at(img: &RgbaImage, map: &AlphaMap, x0: i64, y0: i64, gain: f32) -> f32
     total / 4.0
 }
 
+/// How well a logo layer explains the outline pixels one by one:
+/// (average, weakest quadrant), 1.0 = every pixel, about -1.0 = no logo.
+///
+/// Printed text under the logo has edges far stronger than the logo's own, so
+/// sums over the outline (as in [`score_at`]) are swamped by a few letters.
+/// Here each outline pixel has one vote, capped at the step the logo causes
+/// there, in the log domain where that step does not depend on the
+/// background: a pixel votes for the logo if removing the layer flattens it,
+/// against if it was already flat, and not at all if a letter edge runs
+/// through it.
+fn vote_at(img: &RgbaImage, map: &AlphaMap, x0: i64, y0: i64, gain: f32) -> (f32, f32) {
+    let n = map.size;
+    let layer = |i: usize, g: f32| (1.0 - (map.a[i] * g).min(MAX_ALPHA)).ln();
+    let log = |x: usize, y: usize| {
+        let p = img.get_pixel((x0 + x as i64) as u32, (y0 + y as i64) as u32);
+        (LOGO_VALUE + 0.5 - luma(p)).max(0.5).ln()
+    };
+    let mut votes = [0.0f32; 4];
+    let mut total = [0.0f32; 4];
+    for y in 0..n - 1 {
+        for x in 0..n - 1 {
+            let i = y * n + x;
+            if map.edge[i] == 0.0 {
+                continue;
+            }
+            let q = usize::from(x >= n / 2) + 2 * usize::from(y >= n / 2);
+            let v0 = log(x, y);
+            for (j, v) in [(i + 1, log(x + 1, y) - v0), (i + n, log(x, y + 1) - v0)] {
+                let t = layer(j, gain) - layer(i, gain);
+                // The cap ignores `gain`, so votes compare across strengths.
+                let cap = (layer(j, 1.0) - layer(i, 1.0)).abs();
+                if cap > VOTE_MIN_STEP {
+                    votes[q] += v.abs().min(cap) - (v - t).abs().min(cap);
+                    total[q] += cap;
+                }
+            }
+        }
+    }
+    let q: [f32; 4] = std::array::from_fn(|i| votes[i] / total[i].max(1e-6));
+    (
+        q.iter().sum::<f32>() / 4.0,
+        q.iter().cloned().fold(f32::MAX, f32::min),
+    )
+}
+
+/// Outline steps (log domain) smaller than this do not vote.
+const VOTE_MIN_STEP: f32 = 0.01;
+/// Votes (average, weakest quadrant) that prove a logo at a known placement.
+/// Under dense text real logos measured 0.54 / 0.37; the best of thousands of
+/// logo-free boxes stayed below 0.
+const VOTE_FOUND: (f32, f32) = (0.3, 0.1);
+/// A match with a lower average vote is texture or text, not a logo. Real
+/// logos measured 0.04 (faint Flow logo on grass) or more, letters taken for
+/// a logo -0.11 or less.
+const VOTE_FLOOR: f32 = -0.05;
+
+/// Find a logo at a known placement by [`vote_at`], which also works when
+/// printed text runs under the logo. `score` is the average vote.
+fn detect_by_votes(img: &RgbaImage) -> Option<Detection> {
+    let (w, h) = (img.width() as i64, img.height() as i64);
+    let mut best: Option<Detection> = None;
+    for v in Variant::ALL {
+        let map = v.alpha();
+        let n = map.size as i64;
+        for dy in -SEARCH_RADIUS..=SEARCH_RADIUS {
+            for dx in -SEARCH_RADIUS..=SEARCH_RADIUS {
+                let (x, y) = (w - v.margin() - n + dx, h - v.margin() - n + dy);
+                if x < 0 || y < 0 || x + n > w || y + n > h {
+                    continue;
+                }
+                let (score, weakest) = vote_at(img, map, x, y, 1.0);
+                if score >= VOTE_FOUND.0
+                    && weakest >= VOTE_FOUND.1
+                    && best.is_none_or(|b| score > b.score)
+                {
+                    best = Some(Detection {
+                        variant: v,
+                        x: x as u32,
+                        y: y as u32,
+                        size: n as u32,
+                        gain: 1.0,
+                        score,
+                    });
+                }
+            }
+        }
+    }
+    let mut d = best?;
+    // Stay at the measured strength unless another one is clearly better: on
+    // bright paper the votes hardly change with small steps.
+    let unit = d.score;
+    for step in 0..=20 {
+        let g = 0.8 + step as f32 * 0.02;
+        let (score, _) = vote_at(img, d.variant.alpha(), d.x as i64, d.y as i64, g);
+        if score > d.score && score > unit + 0.05 {
+            d.score = score;
+            d.gain = g;
+        }
+    }
+    Some(d)
+}
+
 /// Find the logo. Returns the best candidate even if its score is low; compare
 /// `score` against a threshold (see [`DEFAULT_THRESHOLD`]).
 ///
@@ -570,6 +672,10 @@ pub fn remove_all(img: &mut RgbaImage, threshold: f32) -> (Vec<Detection>, Optio
         let Some(d) = best.filter(|d| d.score >= threshold) else {
             break;
         };
+        let map = map_at(d.variant, d.size);
+        if vote_at(img, &map, d.x as i64, d.y as i64, d.gain).0 < VOTE_FLOOR {
+            break;
+        }
         // The same spot again means the removal left a trace, not a new logo.
         if found
             .iter()
@@ -630,6 +736,22 @@ pub fn remove_all(img: &mut RgbaImage, threshold: f32) -> (Vec<Detection>, Optio
         if let Some((_, layers, peeled)) = best_peel {
             *img = peeled;
             found = layers;
+        }
+    }
+
+    // Text under the logo hides it from the outline score, or skews its
+    // strength. The votes see past the text, so they decide unless the fit
+    // above is already clean there.
+    if let Some(d) = detect_by_votes(&original) {
+        let same = |f: &Detection| {
+            f.variant == d.variant && f.x.abs_diff(d.x) <= 1 && f.y.abs_diff(d.y) <= 1
+        };
+        let settled = found.len() > 1 && found.iter().any(same)
+            || found.iter().any(|f| same(f) && f.score >= CLEAN_FIT);
+        if !settled {
+            *img = original;
+            remove(img, &d);
+            found = vec![d];
         }
     }
     (found, first_best)
